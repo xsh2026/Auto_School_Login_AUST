@@ -37,7 +37,7 @@ python main.py
 
 ### 方式二：直接使用打包好的可执行文件（推荐给普通用户）
 
-去 [Releases]() 页面下载对应平台的单文件，**无需安装 Python**，双击即用：
+去 [Releases](https://github.com/xsh2026/Auto_School_Login_AUST/releases) 页面下载对应平台的单文件，**无需安装 Python**，双击即用：
 
 | 平台 | 文件 | 
 |------|------|
