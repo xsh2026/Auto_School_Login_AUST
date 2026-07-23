@@ -1,0 +1,27 @@
+# Auto-generated
+__pycache__/
+*.pyc
+*.pyo
+
+# User config (contains credentials)
+config.json
+
+# PyInstaller output
+dist/
+build/
+*.spec
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Silent mode error log
+silent_error.log
+error.log
+
+# Windows shortcuts (hardcoded paths)
+*.lnk
