@@ -1,0 +1,582 @@
+"""离线测试：全部网络请求、配置写入、注册表操作和系统时钟都被 mock，
+不会触发真实的校园网登录/注销，也不会改动用户配置。"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qsl, urlparse
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT))
+sys.path.insert(0, str(PROJECT / "src"))
+
+import requests  # noqa: E402
+
+import core.config as config  # noqa: E402
+import core.login as login  # noqa: E402
+import main as app_main  # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, text="", exc=None):
+        self.text = text
+        self.exc = exc
+
+
+class FakeSession:
+    def __init__(self, text="", exc=None):
+        self.text = text
+        self.exc = exc
+        self.calls = 0
+        self.urls = []
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        self.urls.append(args[0] if args else kwargs.get("url", ""))
+        if self.exc:
+            raise self.exc
+        return FakeResponse(self.text)
+
+
+class LoginProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.old_preflight = login._preflight
+        self.old_verify = login._verify_login
+        self.old_session = login._session
+        login._preflight = lambda server: True
+        login._verify_login = lambda server, data: {
+            "success": True, "message": "登录成功 ✓（已登录）", "raw": str(data),
+        }
+
+    def tearDown(self):
+        login._preflight = self.old_preflight
+        login._verify_login = self.old_verify
+        login._session = self.old_session
+
+    def request(self, payload=None, exc=None):
+        login._session = FakeSession(text=payload or "", exc=exc)
+        return login.send_login_request("http://10.255.0.19/drcom/login", "10.255.0.19")
+
+    def test_result_1_is_success(self):
+        result = self.request('dr1003({"result":1,"msga":"ok"});')
+        self.assertTrue(result["success"])
+        self.assertFalse(result["already_online"])
+
+    def test_result_2_is_already_online_not_failure(self):
+        result = self.request('dr1003({"result":2,"msga":"already online"});')
+        self.assertTrue(result["success"])
+        self.assertTrue(result["already_online"])
+        self.assertTrue(result["message"].startswith("账号已在线"))
+
+    def test_result_2_with_failed_verification_is_not_retried(self):
+        login._verify_login = lambda server, data: {
+            "success": False, "message": "未检测到登录状态", "retryable": True,
+        }
+        result = self.request('dr1003({"result":2,"msga":"already online"});')
+        self.assertFalse(result["success"])
+        self.assertFalse(result["retryable"])
+        self.assertIn("强制重连", result["message"])
+
+    def test_bad_password_is_not_retryable(self):
+        result = self.request('dr1003({"result":0,"msga":"密码错误"});')
+        self.assertFalse(result["success"])
+        self.assertEqual(result["raw_result"], 0)
+        self.assertFalse(result["retryable"])
+
+    def test_kicked_session_is_retryable(self):
+        result = self.request('dr1003({"result":6,"msga":"被挤下线"});')
+        self.assertFalse(result["success"])
+        self.assertTrue(result["retryable"])
+
+    def test_connection_error_is_retryable(self):
+        result = self.request(exc=requests.exceptions.ConnectionError("boom"))
+        self.assertFalse(result["success"])
+        self.assertTrue(result["retryable"])
+
+    def test_parse_jsonp(self):
+        self.assertEqual(login._parse_jsonp('dr1003({"result":1});')["result"], 1)
+        self.assertEqual(login._parse_jsonp("not json"), {})
+
+    def test_mask_url_hides_credentials(self):
+        masked = login.mask_url(
+            "http://10.255.0.19/drcom/login?callback=dr1004"
+            "&DDDDD=2025000000%40aust&upass=s3cret"
+            "&user_account=2025000000%40aust&user_password=s3cret"
+            "&wlan_user_ip=10.0.32.7&wlan_user_mac=000000000000&v=8953"
+        )
+        self.assertNotIn("s3cret", masked)
+        self.assertNotIn("2025000000", masked)
+        self.assertNotIn("10.0.32.7", masked)
+        self.assertNotIn("000000000000", masked)
+        self.assertIn("upass=***", masked)
+        self.assertIn("user_password=***", masked)
+
+    def test_portal_reachable_accepts_any_http_response(self):
+        old_get = login.requests.get
+        calls = []
+        login.requests.get = lambda *a, **k: calls.append(k) or FakeResponse("ok")
+        try:
+            self.assertTrue(login.portal_reachable("10.255.0.19", timeout=2))
+            self.assertEqual(calls[0]["allow_redirects"], False)
+            login.requests.get = lambda *a, **k: (_ for _ in ()).throw(
+                requests.exceptions.ConnectionError("down"))
+            self.assertFalse(login.portal_reachable("10.255.0.19", timeout=2))
+            self.assertFalse(login.portal_reachable("", timeout=2))
+        finally:
+            login.requests.get = old_get
+
+    def test_internet_reachable_rejects_portal_pages(self):
+        old_get = login.requests.get
+        responses = [
+            FakeResponse("<html><title>Dr.COM 校园网登录</title></html>"),
+            FakeResponse("<html><title>百度一下，你就知道</title></html>"),
+        ]
+        login.requests.get = lambda *a, **k: responses.pop(0)
+        try:
+            self.assertTrue(login.internet_reachable(timeout=1))
+        finally:
+            login.requests.get = old_get
+
+        login.requests.get = lambda *a, **k: FakeResponse("<html>Dr.COM 登录页</html>")
+        try:
+            self.assertFalse(login.internet_reachable(timeout=1))
+        finally:
+            login.requests.get = old_get
+
+    def test_build_login_url_matches_official_flow(self):
+        context = {
+            "program_index": "TESTPROG",
+            "page_index": "TESTPAGE",
+            "enable_r3": 0,
+            "local_ip": "10.0.32.7",
+        }
+        old_fetch = login.fetch_portal_context
+        old_random = login._random_v
+        login.fetch_portal_context = lambda server, timeout=5: dict(context)
+        login._random_v = lambda: "1234"
+        try:
+            url = login.build_login_url("u", "p", "student_telecom", "10.255.0.19")
+        finally:
+            login.fetch_portal_context = old_fetch
+            login._random_v = old_random
+
+        parsed = urlparse(url)
+        self.assertEqual(parsed.path, "/drcom/login")
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        data = dict(pairs)
+        self.assertEqual(data["callback"], "dr1004")
+        self.assertEqual(data["DDDDD"], "u@aust")
+        self.assertEqual(data["upass"], "p")
+        self.assertEqual(data["user_account"], "u@aust")
+        self.assertEqual(data["user_password"], "p")
+        self.assertEqual(data["0MKKey"], "123456")
+        self.assertEqual(data["R1"], "0")
+        self.assertEqual(data["R2"], "")
+        self.assertEqual(data["R3"], "0")
+        self.assertEqual(data["R6"], "1")
+        self.assertEqual(data["R7"], "0")
+        self.assertEqual(data["para"], "00")
+        self.assertEqual(data["v6ip"], "")
+        self.assertEqual(data["wlan_user_ip"], "10.0.32.7")
+        self.assertEqual(data["wlan_user_ipv6"], "")
+        self.assertEqual(data["wlan_user_mac"], "000000000000")
+        self.assertEqual(data["wlan_ac_name"], "")
+        self.assertEqual(data["jsVersion"], "4.5.1")
+        self.assertEqual(data["terminal_type"], "2")
+        self.assertEqual(data["mac_type"], "1")
+        self.assertEqual(data["operate"], "portal_login")
+        self.assertEqual(data["business_type"], "1")
+        self.assertEqual(data["enable_r3"], "0")
+        self.assertEqual(data["program_index"], "TESTPROG")
+        self.assertEqual(data["page_index"], "TESTPAGE")
+        self.assertEqual(data["v"], "1234")
+        self.assertEqual(data["user_agent"], login._PORTAL_UA)
+        self.assertEqual([v for k, v in pairs if k == "lang"], ["zh-cn", "zh"])
+
+    def test_build_login_url_legacy_fallback(self):
+        old_fetch = login.fetch_portal_context
+        login.fetch_portal_context = lambda server, timeout=5: None
+        try:
+            url = login.build_login_url("u", "p", "student_telecom", "10.255.0.19")
+        finally:
+            login.fetch_portal_context = old_fetch
+        pairs = parse_qsl(urlparse(url).query, keep_blank_values=True)
+        data = dict(pairs)
+        self.assertEqual(data["callback"], "dr1003")
+        self.assertEqual(data["DDDDD"], "u@aust")
+        self.assertEqual(data["R6"], "0")
+        self.assertEqual(data["v"], "8953")
+        self.assertNotIn("program_index", data)
+
+    def test_isp_account_suffixes_match_official_options(self):
+        expected = {
+            "teacher": "@jzg",
+            "student_telecom": "@aust",
+            "student_unicom": "@unicom",
+            "student_mobile": "@cmcc",
+            "student_free": "",
+            "telecom": "@aust",
+            "unicom": "@unicom",
+            "mobile": "@cmcc",
+            "free": "",
+            "school": "@aust",
+        }
+        for isp, suffix in expected.items():
+            with self.subTest(isp=isp):
+                self.assertEqual(login._account_with_suffix("demo", isp), "demo" + suffix)
+
+    def test_check_portal_online_uses_readonly_chkstatus(self):
+        old_session = login._session
+        old_fetch = login.fetch_portal_context
+        fake = FakeSession('dr1002({"result":1,"uid":"demo"})')
+        login._session = fake
+        login.fetch_portal_context = lambda server, timeout=5: {
+            "program_index": "P", "page_index": "I"}
+        try:
+            result = login.check_portal_online("10.255.0.19")
+        finally:
+            login._session = old_session
+            login.fetch_portal_context = old_fetch
+
+        self.assertTrue(result["online"])
+        self.assertEqual(result["uid"], "demo")
+        self.assertEqual(fake.calls, 1)
+        self.assertIn("/drcom/chkstatus", fake.urls[0])
+        self.assertIn("program_index=P", fake.urls[0])
+        self.assertIn("page_index=I", fake.urls[0])
+        self.assertNotIn("DDDDD", fake.urls[0])
+
+    def test_build_logout_url_uses_page_indices(self):
+        context = {"program_index": "TESTPROG", "page_index": "TESTPAGE"}
+        old_fetch = login.fetch_portal_context
+        old_random = login._random_v
+        login.fetch_portal_context = lambda server, timeout=5: dict(context)
+        login._random_v = lambda: "4321"
+        try:
+            url = login.build_logout_url("10.255.0.19")
+        finally:
+            login.fetch_portal_context = old_fetch
+            login._random_v = old_random
+        parsed = urlparse(url)
+        self.assertEqual(parsed.path, "/drcom/logout")
+        data = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        self.assertEqual(data["callback"], "dr1003")
+        self.assertEqual(data["program_index"], "TESTPROG")
+        self.assertEqual(data["page_index"], "TESTPAGE")
+        self.assertEqual(data["jsVersion"], "4.5.1")
+        self.assertEqual(data["v"], "4321")
+        self.assertEqual(data["lang"], "zh")
+
+    def test_fetch_portal_context_parses_loadconfig(self):
+        old_session = login._session
+        old_get_ip = login.get_local_ip
+        payload = (
+            'dr1001({"code":1,"msg":"ok","data":{'
+            '"program_index":"OStramTEST","page_index":"pageTEST",'
+            '"login_method":0,"enable_r3":0,"en_md5":0,'
+            '"un_bind_mac":1,"register_mode":1,"page_name":"测试页"}});'
+        )
+        session = FakeSession(text=payload)
+        login._session = session
+        login.get_local_ip = lambda server: "10.0.32.7"
+        try:
+            context = login.fetch_portal_context("10.255.0.19")
+        finally:
+            login._session = old_session
+            login.get_local_ip = old_get_ip
+        self.assertEqual(context["program_index"], "OStramTEST")
+        self.assertEqual(context["page_index"], "pageTEST")
+        self.assertEqual(context["local_ip"], "10.0.32.7")
+        self.assertEqual(context["un_bind_mac"], 1)
+        self.assertEqual(len(session.urls), 1)
+        self.assertIn(":801/eportal/portal/page/loadConfig?", session.urls[0])
+        self.assertIn("wlan_user_ip=MTAuMC4zMi43", session.urls[0])
+
+    def test_logout_is_verified_by_real_internet(self):
+        old_session = login._session
+        old_preflight = login._preflight
+        old_internet = login.internet_reachable
+        old_sleep = login.time.sleep
+        context = {"program_index": "P", "page_index": "Q"}
+        login._session = FakeSession(text='dr1003({"result":1,"msg":"ok"});')
+        login._preflight = lambda server: True
+        login.time.sleep = lambda seconds: None
+        try:
+            login.internet_reachable = lambda timeout=4: True
+            result = login.send_logout_request("10.255.0.19", context=context)
+            self.assertFalse(result["success"])
+            self.assertIn("仍可访问", result["message"])
+
+            login.internet_reachable = lambda timeout=4: False
+            result = login.send_logout_request("10.255.0.19", context=context)
+            self.assertTrue(result["success"])
+        finally:
+            login._session = old_session
+            login._preflight = old_preflight
+            login.internet_reachable = old_internet
+            login.time.sleep = old_sleep
+
+
+class LoginVerifyTests(unittest.TestCase):
+    def test_verify_login_does_not_send_second_login(self):
+        old_sleep = login.time.sleep
+        old_status = login.check_login_status
+        login.time.sleep = lambda seconds: None
+        login.check_login_status = lambda server: (_ for _ in ()).throw(
+            AssertionError("status check must not send another login"))
+        try:
+            result = login._verify_login("10.255.0.19", {"result": 1, "uid": "x"})
+        finally:
+            login.time.sleep = old_sleep
+            login.check_login_status = old_status
+        self.assertTrue(result["success"])
+
+
+class SilentRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.old_attrs = {
+            "portal": login.portal_reachable,
+            "internet": login.internet_reachable,
+            "status": login.check_login_status,
+            "login": login.send_login_request,
+            "url": login.build_login_url,
+            "load_config": config.load_config,
+            "log": app_main._log_silent,
+            "sleep": time.sleep,
+            "monotonic": time.monotonic,
+        }
+        self.logs = []
+        self.clock = {"now": 0.0}
+        self.calls = {"portal": 0, "internet": 0, "status": 0, "login": 0}
+        self.reachable_seq = [True]
+        self.internet_seq = [False]
+        self.status = {"logged_in": False, "message": "未登录"}
+        self.login_seq = [{"success": True, "message": "登录成功 ✓"}]
+        self.retry_minutes = 1
+
+        def fake_sleep(seconds):
+            self.clock["now"] += max(0.0, seconds)
+
+        def fake_monotonic():
+            return self.clock["now"]
+
+        def portal_reachable(server, timeout=4):
+            i = self.calls["portal"]
+            self.calls["portal"] += 1
+            return self.reachable_seq[min(i, len(self.reachable_seq) - 1)]
+
+        def internet_reachable(timeout=4):
+            i = self.calls["internet"]
+            self.calls["internet"] += 1
+            return self.internet_seq[min(i, len(self.internet_seq) - 1)]
+
+        def check_status(server):
+            self.calls["status"] += 1
+            return dict(self.status)
+
+        def send_login(url, server, timeout=10):
+            i = self.calls["login"]
+            self.calls["login"] += 1
+            return dict(self.login_seq[min(i, len(self.login_seq) - 1)])
+
+        login.portal_reachable = portal_reachable
+        login.internet_reachable = internet_reachable
+        login.check_login_status = check_status
+        login.send_login_request = send_login
+        login.build_login_url = lambda u, p, i, s: "http://mock/mock-login"
+        config.load_config = lambda: {
+            "username": "testuser",
+            "password": "testpass",
+            "isp": "student_telecom",
+            "server": "10.255.0.19",
+            "silent_retry_minutes": self.retry_minutes,
+        }
+        app_main._log_silent = lambda msg: self.logs.append(msg)
+        time.sleep = fake_sleep
+        time.monotonic = fake_monotonic
+
+    def tearDown(self):
+        login.portal_reachable = self.old_attrs["portal"]
+        login.internet_reachable = self.old_attrs["internet"]
+        login.check_login_status = self.old_attrs["status"]
+        login.send_login_request = self.old_attrs["login"]
+        login.build_login_url = self.old_attrs["url"]
+        config.load_config = self.old_attrs["load_config"]
+        app_main._log_silent = self.old_attrs["log"]
+        time.sleep = self.old_attrs["sleep"]
+        time.monotonic = self.old_attrs["monotonic"]
+
+    def test_already_online_is_idempotent(self):
+        self.internet_seq = [True]
+        app_main._run_silent()
+        self.assertEqual(self.calls, {"portal": 1, "internet": 1, "status": 0, "login": 0})
+        self.assertTrue(any("当前已在线且外网可用" in line for line in self.logs))
+
+    def test_network_delay_then_login(self):
+        self.reachable_seq = [False, False, True]
+        self.internet_seq = [False, True]
+        self.login_seq = [{"success": True, "message": "登录成功 ✓"}]
+        app_main._run_silent()
+        self.assertEqual(self.calls["portal"], 3)
+        self.assertEqual(self.calls["internet"], 2)
+        self.assertEqual(self.calls["status"], 1)
+        self.assertEqual(self.calls["login"], 1)
+        self.assertTrue(any(line.startswith("登录成功且外网可用") for line in self.logs))
+
+    def test_status_check_that_authenticates_is_recognized(self):
+        # 第一次外网不可用；状态查询发送的请求本身触发了认证，第二次外网探测恢复
+        self.internet_seq = [False, True]
+        self.status = {"logged_in": True, "message": "已登录"}
+        self.login_seq = []
+        app_main._run_silent()
+        self.assertEqual(self.calls["internet"], 2)
+        self.assertEqual(self.calls["status"], 1)
+        self.assertEqual(self.calls["login"], 0)
+        self.assertTrue(any("认证检查通过" in line for line in self.logs))
+
+    def test_retryable_failure_then_success(self):
+        self.internet_seq = [False, False, True]
+        self.login_seq = [
+            {"success": False, "message": "连接超时", "retryable": True},
+            {"success": True, "message": "登录成功 ✓"},
+        ]
+        app_main._run_silent()
+        self.assertEqual(self.calls["login"], 2)
+        self.assertEqual(self.calls["internet"], 3)
+        self.assertEqual(self.calls["status"], 2)
+        self.assertTrue(any("第 1 次登录失败" in line for line in self.logs))
+
+    def test_bad_password_stops_immediately(self):
+        self.internet_seq = [False]
+        self.login_seq = [
+            {"success": False, "message": "账号或密码错误", "retryable": False, "raw_result": 0}
+        ]
+        app_main._run_silent()
+        self.assertEqual(self.calls["login"], 1)
+        self.assertEqual(self.calls["internet"], 1)
+        self.assertTrue(any("停止自动重试" in line for line in self.logs))
+
+    def test_gives_up_after_retry_window(self):
+        self.reachable_seq = [False]
+        app_main._run_silent()
+        self.assertGreaterEqual(self.calls["portal"], 2)
+        self.assertEqual(self.calls["internet"], 0)
+        self.assertTrue(any("放弃" in line for line in self.logs))
+        self.assertGreaterEqual(self.clock["now"], 60)
+
+    def test_ghost_session_is_detected_and_hinted(self):
+        self.internet_seq = [False]
+        self.status = {"logged_in": True, "message": "已登录"}
+        self.login_seq = [{"success": True, "message": "登录成功 ✓"}]
+        app_main._run_silent()
+        self.assertGreaterEqual(self.calls["internet"], 2)
+        self.assertGreaterEqual(self.calls["login"], 1)
+        self.assertTrue(any("疑似幽灵会话" in line for line in self.logs))
+        self.assertTrue(any("强制重连" in line for line in self.logs))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults_clamp_and_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            old_get_path = config.get_config_path
+            config.get_config_path = lambda: path
+            try:
+                cfg = config.load_config()
+                self.assertEqual(cfg["silent_retry_minutes"], 60)
+                self.assertFalse(cfg["auto_start_silent"])
+                self.assertFalse(cfg["background_monitor"])
+                self.assertFalse(cfg["monitor_schedule_enabled"])
+                self.assertEqual(cfg["monitor_start_time"], "08:00")
+                self.assertEqual(cfg["monitor_end_time"], "22:00")
+                self.assertTrue(cfg["monitor_manual_logout_guard"])
+
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump({
+                        "username": "u",
+                        "password": "p",
+                        "silent_retry_minutes": 999,
+                        "auto_start_silent": True,
+                        "background_monitor": True,
+                        "monitor_schedule_enabled": True,
+                        "monitor_start_time": "7:05",
+                        "monitor_end_time": "25:99",
+                        "monitor_manual_logout_guard": False,
+                    }, handle)
+                cfg = config.load_config()
+                self.assertEqual(cfg["silent_retry_minutes"], 180)
+                self.assertTrue(cfg["auto_start_silent"])
+                self.assertTrue(cfg["background_monitor"])
+                self.assertTrue(cfg["monitor_schedule_enabled"])
+                self.assertEqual(cfg["monitor_start_time"], "07:05")
+                self.assertEqual(cfg["monitor_end_time"], "22:00")
+                self.assertFalse(cfg["monitor_manual_logout_guard"])
+                self.assertEqual(cfg["server"], "10.255.0.19")
+
+                self.assertTrue(config.save_config(cfg))
+                with open(path, "r", encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertEqual(saved["silent_retry_minutes"], 180)
+            finally:
+                config.get_config_path = old_get_path
+
+    def test_silent_log_rotation_uses_backup(self):
+        old_base = app_main.BASE_DIR
+        old_max = app_main._LOG_MAX_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            app_main.BASE_DIR = tmp
+            app_main._LOG_MAX_BYTES = 120
+            try:
+                for i in range(5):
+                    app_main._log_silent("x" * 80 + f" #{i}")
+            finally:
+                app_main.BASE_DIR = old_base
+                app_main._LOG_MAX_BYTES = old_max
+            files = sorted(os.listdir(tmp))
+            self.assertIn("silent_error.log", files)
+            self.assertIn("silent_error.log.1", files)
+
+
+class MainEntryTests(unittest.TestCase):
+    def _run_main_with_config(self, argv, monitor):
+        old_argv = sys.argv
+        old_run_gui = app_main._run_gui
+        old_run_silent = app_main._run_silent
+        old_load = config.load_config
+        calls = []
+        config.load_config = lambda: {"background_monitor": monitor}
+        app_main._run_gui = lambda start_minimized=False: calls.append(
+            ("gui", start_minimized))
+        app_main._run_silent = lambda: calls.append(("silent", None))
+        sys.argv = argv
+        try:
+            app_main.main()
+        finally:
+            sys.argv = old_argv
+            app_main._run_gui = old_run_gui
+            app_main._run_silent = old_run_silent
+            config.load_config = old_load
+        return calls
+
+    def test_silent_entry_keeps_headless_when_monitor_off(self):
+        self.assertEqual(
+            self._run_main_with_config(["main.py", "--silent"], False),
+            [("silent", None)])
+
+    def test_silent_entry_starts_minimized_gui_when_monitor_on(self):
+        self.assertEqual(
+            self._run_main_with_config(["main.py", "--silent"], True),
+            [("gui", True)])
+
+    def test_normal_entry_starts_gui(self):
+        self.assertEqual(
+            self._run_main_with_config(["main.py"], False),
+            [("gui", False)])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

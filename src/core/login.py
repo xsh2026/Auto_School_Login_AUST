@@ -3,15 +3,29 @@ Dr.COM 校园网登录协议封装
 使用 requests.Session 保持会话
 """
 
+import base64
 import json
 import os
+import random
+import re
+import socket
+import time
 import requests
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlparse
+
+# 官方 ePortal 手机页使用的 UA（2026-12 抓包验证；ePortal 的协议参数与该终端类型一致）
+_PORTAL_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro Fold) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Edg/159.0.0.0 Mobile Safari/537.36"
+)
+_JS_VERSION = "4.5.1"
+_EPORTAL_PORT = 801
+_MOBILE_TERMINAL_TYPE = "2"
 
 # 通用浏览器 Headers
 _HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": _PORTAL_UA,
     "Accept": "*/*",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
     "Referer": "http://10.255.0.19/",
@@ -30,6 +44,65 @@ def _preflight(server: str) -> bool:
         return False
 
 
+def _server_host(server: str) -> str:
+    """从 server 配置中提取主机名（兼容不带 scheme / 带端口写法）。"""
+    value = (server or "").strip()
+    if "://" in value:
+        return urlparse(value).hostname or ""
+    return value.split("/")[0].split(":")[0]
+
+
+def _base_url(server: str) -> str:
+    value = (server or "").strip().rstrip("/")
+    if not value:
+        return ""
+    if value.startswith(("http://", "https://")):
+        return value
+    return "http://" + value
+
+
+def _random_v() -> str:
+    """ePortal 的 v 参数只是随机缓存破坏值（抓包中为 500~10499）。"""
+    return str(random.randint(500, 10499))
+
+
+def get_local_ip(server: str) -> str:
+    """获取访问认证服务器时使用的本机 IPv4 地址（UDP connect 不发包）。"""
+    host = _server_host(server)
+    if not host:
+        return ""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect((host, 80))
+            return sock.getsockname()[0]
+    except Exception:
+        return ""
+
+
+def _account_with_suffix(username: str, isp: str) -> str:
+    # 校园网官方 ePortal 登录页的出口下拉框（已从门户前端资源中核对）：
+    #   教职工 @jzg / 学生电信 @aust / 学生联通 @unicom / 学生移动 @cmcc
+    #   访问校内资源（免费）不带后缀，直接发送学号。
+    # 2026-12 的移动/校内免费资源抓包也验证了这两种账号写法。
+    isp_map = {
+        "teacher": "@jzg",
+        "student_telecom": "@aust",
+        "student_unicom": "@unicom",
+        "student_mobile": "@cmcc",
+        "student_free": "",
+        # 旧版兼容
+        "telecom": "@aust",
+        "unicom": "@unicom",
+        "mobile": "@cmcc",
+        "free": "",
+        "school": "@aust",
+        "other": "@aust",
+    }
+    suffix = isp_map.get(isp, "")
+    return f"{username}{suffix}" if suffix else username
+
+
 def _parse_jsonp(text: str) -> dict:
     """解析 Dr.COM 的 JSONP 响应: dr1003({...}); 或 dr1002({...});"""
     try:
@@ -43,40 +116,228 @@ def _parse_jsonp(text: str) -> dict:
         return {}
 
 
-def build_login_url(username: str, password: str, isp: str, server: str) -> str:
-    """构建 Dr.COM 登录 URL"""
-    base = f"http://{server}/drcom/login"
+def mask_url(url: str) -> str:
+    """隐藏登录 URL 中的账号和密码，避免写入日志或界面诊断信息。"""
+    def _mask(match):
+        return match.group(1) + "***"
+    pattern = r"([?&](?:DDDDD|upass|user_account|user_password|wlan_user_mac|wlan_user_ip|wlan_user_ipv6)=)[^&]*"
+    return re.sub(pattern, _mask, str(url))
 
-    isp_map = {
-        "teacher": "@aust",
-        "student_telecom": "@aust",
-        "student_unicom": "",
-        "student_mobile": "",
-        # 旧版兼容
-        "telecom": "@aust",
-        "unicom": "",
-        "mobile": "",
-        "school": "@aust",
-        "other": "@aust",
-    }
-    suffix = isp_map.get(isp, "")
-    ddddd = f"{username}{suffix}" if suffix else username
 
-    params = {
-        "callback": "dr1003",
-        "DDDDD": ddddd,
-        "upass": password,
-        "0MKKey": "123456",
-        "R1": "0",
-        "R3": "0",
-        "R6": "0",
-        "para": "00",
-        "v6ip": "",
-        "v": "8953",
-    }
+def portal_reachable(server: str, timeout: int = 4) -> bool:
+    """
+    只读探测认证服务器是否可达。
+    只向门户根路径发 GET；收到任意 HTTP 响应都视为可达，
+    避免把 4xx / 跳转等正常响应误判成“网络未就绪”。
+    """
+    server = (server or "").strip().rstrip("/")
+    if not server:
+        return False
+    if server.startswith(("http://", "https://")):
+        url = server if server.endswith("/") else server + "/"
+    else:
+        url = f"http://{server}/"
+    try:
+        requests.get(url, headers=_HEADERS, timeout=timeout, allow_redirects=False)
+        return True
+    except Exception:
+        return False
 
-    query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
-    return f"{base}?{query}"
+
+_PORTAL_KEYWORDS = (
+    "10.255.0.19", "Dr.COM", "请输入账号", "登录密码",
+    "教职工请选择", "学生请选择", "运营商出口登录",
+)
+
+_INTERNET_TEST_URLS = (
+    "http://www.baidu.com",
+    "http://www.qq.com",
+    "http://www.bilibili.com",
+    "https://www.baidu.com",
+)
+
+
+def internet_reachable(timeout: int = 4) -> bool:
+    """
+    只读探测真实外网访问，用于启动时判断“已在线”以及登录后的幽灵会话检测。
+    若返回的是校园网门户劫持页，则视为未登录/不可上网。
+    """
+    for url in _INTERNET_TEST_URLS:
+        try:
+            resp = requests.get(url, headers=_HEADERS, timeout=timeout, allow_redirects=True)
+            content = (resp.text or "")[:2000]
+            if any(keyword in content for keyword in _PORTAL_KEYWORDS):
+                continue
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def fetch_portal_context(server: str, timeout: int = 5):
+    """
+    读取 ePortal 页面配置，取得登录/注销所需的 program_index、page_index。
+    只读 GET 请求（端口 801）；失败时返回 None，调用方会回退到旧版登录参数。
+    """
+    host = _server_host(server)
+    if not host:
+        return None
+    local_ip = get_local_ip(host)
+    b64_ip = base64.b64encode(local_ip.encode("utf-8")).decode("ascii") if local_ip else ""
+    params = [
+        ("callback", "dr1001"),
+        ("program_index", ""),
+        ("wlan_vlan_id", "1"),
+        ("wlan_user_ip", b64_ip),
+        ("wlan_user_ipv6", ""),
+        ("wlan_user_ssid", ""),
+        ("wlan_user_areaid", ""),
+        ("wlan_ac_ip", ""),
+        ("wlan_ap_mac", "000000000000"),
+        ("gw_id", "000000000000"),
+        ("page_index", ""),
+        ("jsVersion", "4.X"),
+        ("v", _random_v()),
+        ("lang", "zh"),
+    ]
+    url = (
+        f"http://{host}:{_EPORTAL_PORT}/eportal/portal/page/loadConfig?"
+        + urlencode(params)
+    )
+    try:
+        resp = _session.get(url, timeout=timeout)
+        payload = _parse_jsonp(resp.text.strip())
+        info = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(info, dict):
+            return None
+        program_index = str(info.get("program_index") or "")
+        page_index = str(info.get("page_index") or "")
+        if not program_index and not page_index:
+            return None
+
+        def _int_value(key):
+            try:
+                return int(info.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        return {
+            "program_index": program_index,
+            "page_index": page_index,
+            "login_method": _int_value("login_method"),
+            "enable_r3": _int_value("enable_r3"),
+            "en_md5": _int_value("en_md5"),
+            "un_bind_mac": _int_value("un_bind_mac"),
+            "register_mode": _int_value("register_mode"),
+            "page_name": str(info.get("page_name") or ""),
+            "local_ip": local_ip,
+        }
+    except Exception:
+        return None
+
+
+def check_portal_online(server: str, timeout: int = 4) -> dict:
+    """
+    只读查询校内认证状态（/drcom/chkstatus），不会发送账号密码，也不会触发登录。
+
+    用于“访问校内资源（免费）”模式：该模式通常无法访问外网，不能再用百度等
+    外网站点判断是否登录，需以门户的 result==1 为准。返回 online 为
+    True / False，接口无法确认时为 None。
+    """
+    try:
+        ctx = fetch_portal_context(server) or {}
+    except Exception:
+        ctx = {}
+    params = [
+        ("callback", "dr1002"),
+        ("program_index", str(ctx.get("program_index", "") or "")),
+        ("page_index", str(ctx.get("page_index", "") or "")),
+        ("jsVersion", "4.X"),
+        ("v", _random_v()),
+        ("lang", "zh"),
+    ]
+    try:
+        url = f"{_base_url(server)}/drcom/chkstatus?" + urlencode(params)
+        resp = _session.get(url, timeout=timeout)
+        data = _parse_jsonp(resp.text.strip())
+        if not isinstance(data, dict):
+            return {"online": None, "result": None, "error": "无法解析 chkstatus 响应"}
+        result = data.get("result")
+        return {
+            "online": str(result) == "1",
+            "result": result,
+            "uid": data.get("uid", ""),
+            "raw": resp.text[:300],
+        }
+    except Exception as e:
+        return {"online": None, "result": None, "error": str(e)}
+
+
+def build_login_url(username: str, password: str, isp: str, server: str, context: dict = None) -> str:
+    """
+    构建 Dr.COM 登录 URL。
+
+    优先使用 2026-12 抓包验证过的官方完整参数（program_index / page_index / 终端信息等）；
+    如果读不到 ePortal 页面配置，则回退到旧版精简参数，保证兼容性。
+    """
+    base = _base_url(server)
+    account = _account_with_suffix(username, isp)
+    context = context if context is not None else fetch_portal_context(server)
+
+    if not context:
+        params = [
+            ("callback", "dr1003"),
+            ("DDDDD", account),
+            ("upass", password),
+            ("0MKKey", "123456"),
+            ("R1", "0"),
+            ("R3", "0"),
+            ("R6", "0"),
+            ("para", "00"),
+            ("v6ip", ""),
+            ("v", "8953"),
+        ]
+        return f"{base}/drcom/login?" + "&".join(
+            f"{k}={quote(str(v), safe='')}" for k, v in params
+        )
+
+    local_ip = context.get("local_ip") or get_local_ip(server)
+    params = [
+        ("callback", "dr1004"),
+        ("DDDDD", account),
+        ("upass", password),
+        ("0MKKey", "123456"),
+        ("R1", "0"),
+        ("R2", ""),
+        ("R3", "0"),
+        ("R6", "1" if _MOBILE_TERMINAL_TYPE == "2" else "0"),
+        ("para", "00"),
+        ("v6ip", ""),
+        ("R7", "0"),
+        ("user_account", account),
+        ("user_password", password),
+        ("wlan_user_ip", local_ip),
+        ("wlan_user_ipv6", ""),
+        ("authex_enable", ""),
+        ("wlan_user_mac", "000000000000"),
+        ("wlan_ac_name", ""),
+        ("jsVersion", _JS_VERSION),
+        ("terminal_type", _MOBILE_TERMINAL_TYPE),
+        ("lang", "zh-cn"),
+        ("user_agent", _PORTAL_UA),
+        ("enable_r3", str(context.get("enable_r3", 0))),
+        ("mac_type", "1"),
+        ("rcn", ""),
+        ("operate", "portal_login"),
+        ("business_type", "1"),
+        ("program_index", context.get("program_index", "")),
+        ("page_index", context.get("page_index", "")),
+        ("v", _random_v()),
+        ("lang", "zh"),
+    ]
+    return f"{base}/drcom/login?" + "&".join(
+        f"{k}={quote(str(v), safe='')}" for k, v in params
+    )
 
 
 def send_login_request(url: str, server: str, timeout: int = 10) -> dict:
@@ -99,21 +360,38 @@ def send_login_request(url: str, server: str, timeout: int = 10) -> dict:
             return _check_status_via_portal(server, "请求已发送，但无法解析响应")
 
         result = data.get("result", -1)
-        if result == 1:
-            # 登录请求返回成功，但可能有延迟（计费系统同步），二次确认
-            return _verify_login(server, data)
+        if result in (1, 2):
+            # result=1 表示登录成功；result=2 表示账号已在线（可能在别处）。
+            # 两者都通过访问状态接口二次确认，避免把“已在线”误报成登录失败。
+            verified = _verify_login(server, data)
+            if verified.get("success"):
+                verified["already_online"] = result == 2
+                if result == 2:
+                    verified["message"] = "账号已在线（可能在其他地点在线），等待外网验证"
+            else:
+                verified["retryable"] = False
+                if result == 2:
+                    verified["message"] = "服务器提示账号已在线，但当前网络仍不可用，请尝试「强制重连」"
+            return verified
         else:
             msg = data.get("msga", data.get("msg", f"登录失败 (code={result})"))
-            return {"success": False, "message": msg, "raw": text}
+            return {
+                "success": False,
+                "message": msg,
+                "raw": text,
+                "raw_result": result,
+                # 账号不存在 / 密码错误 / 账号停用，重试没有意义
+                "retryable": result not in (0, 3),
+            }
 
     except requests.exceptions.ConnectTimeout:
-        return {"success": False, "message": "连接超时，请检查网络或服务器地址", "raw": ""}
+        return {"success": False, "message": "连接超时，请检查网络或服务器地址", "raw": "", "retryable": True}
     except requests.exceptions.ConnectionError:
-        return {"success": False, "message": "无法连接到认证服务器，请确认已连接校园网", "raw": ""}
+        return {"success": False, "message": "无法连接到认证服务器，请确认已连接校园网", "raw": "", "retryable": True}
     except requests.exceptions.Timeout:
-        return {"success": False, "message": "请求超时", "raw": ""}
+        return {"success": False, "message": "请求超时", "raw": "", "retryable": True}
     except Exception as e:
-        return {"success": False, "message": f"请求出错: {e}", "raw": ""}
+        return {"success": False, "message": f"请求出错: {e}", "raw": "", "retryable": True}
 
 
 def _check_status_via_portal(server: str, fallback_msg: str) -> dict:
@@ -123,27 +401,24 @@ def _check_status_via_portal(server: str, fallback_msg: str) -> dict:
     try:
         result = check_login_status(server)
         if result.get("logged_in"):
-            return {"success": True, "message": f"登录请求已发送（状态确认: {result['message']}）", "raw": ""}
+            return {"success": True, "message": f"登录请求已发送（状态确认: {result['message']}）", "raw": "", "already_online": True}
         else:
-            return {"success": False, "message": fallback_msg, "raw": ""}
+            return {"success": False, "message": fallback_msg, "raw": "", "retryable": True}
     except Exception:
-        return {"success": False, "message": fallback_msg, "raw": ""}
+        return {"success": False, "message": fallback_msg, "raw": "", "retryable": True}
 
 
 def _verify_login(server: str, login_data: dict) -> dict:
     """
-    登录请求返回 result=1 后，通过访问页面内容二次确认登录状态。
+    登录请求返回 result=1/2 后等待计费系统同步。
+
+    注意：不再像旧版那样立刻用同一组凭证再发一次登录请求做“状态确认”。
+    官方页面在 result=1 后直接进入成功页；重复登录可能制造/加重幽灵会话。
+    真实联网由上层的外网探测（GUI 启动登录 / 静默登录）负责确认。
     """
     try:
-        import time
         time.sleep(1)  # 等待计费系统同步
-
-        result = check_login_status(server)
-        if result.get("logged_in"):
-            return {"success": True, "message": f"登录成功 ✓（{result['message']}）", "raw": str(login_data)}
-        else:
-            return {"success": False, "message": "认证服务器接受请求，但未检测到登录状态，请稍后重试", "raw": str(login_data)}
-
+        return {"success": True, "message": "登录成功 ✓", "raw": str(login_data)}
     except Exception as e:
         return {"success": True, "message": f"登录请求已发送（确认检查异常: {e}）", "raw": str(login_data)}
 
@@ -214,29 +489,76 @@ def check_login_status(server: str) -> dict:
         return {"logged_in": False, "message": f"检查失败: {e}"}
 
 
-def build_logout_url(server: str, version: str = "8119") -> str:
-    return f"http://{server}/drcom/logout?callback=dr1002&v={version}"
+def build_logout_url(server: str, context: dict = None) -> str:
+    """
+    构建官方 /drcom/logout URL。
+    ePortal 页面在注销时会自动带上 program_index / page_index / jsVersion / v / lang；
+    缺少这些参数时服务器可能返回假的 result=1 而没有真正注销（幽灵会话的常见原因）。
+    """
+    base = _base_url(server)
+    context = context if context is not None else fetch_portal_context(server)
+    params = [("callback", "dr1003")]
+    if context:
+        params.extend([
+            ("program_index", context.get("program_index", "")),
+            ("page_index", context.get("page_index", "")),
+        ])
+    params.extend([
+        ("jsVersion", _JS_VERSION),
+        ("v", _random_v()),
+        ("lang", "zh"),
+    ])
+    return f"{base}/drcom/logout?" + "&".join(
+        f"{k}={quote(str(v), safe='')}" for k, v in params
+    )
 
 
-def send_logout_request(server: str, timeout: int = 10, version: str = "8119") -> dict:
-    """发送注销请求，注销后二次确认"""
+def send_logout_request(
+    server: str,
+    timeout: int = 10,
+    context: dict = None,
+    verify: bool = True,
+) -> dict:
+    """发送注销请求，并在默认情况下确认真实外网已断开，避免把假注销当成功。"""
     try:
-        url = build_logout_url(server, version)
+        ctx = context if context is not None else fetch_portal_context(server)
+        _preflight(server)
+        url = build_logout_url(server, context=ctx)
         resp = _session.get(url, timeout=timeout)
         text = resp.text.strip()
 
         data = _parse_jsonp(text)
-        if data:
-            result = data.get("result", -1)
-            if result == 1:
-                return {"success": True, "message": "注销成功", "raw": text}
-            else:
-                return {"success": True, "message": f"注销请求已发送 (code={result})", "raw": text}
+        if not data:
+            return {
+                "success": False,
+                "message": "注销响应无法解析，注销结果未确认",
+                "raw": text,
+                "retryable": True,
+            }
 
-        return {"success": True, "message": "注销请求已发送", "raw": text}
+        result = data.get("result", -1)
+        if result not in (1, "1", "ok"):
+            return {
+                "success": False,
+                "message": data.get("msg", f"注销失败 (code={result})"),
+                "raw": text,
+                "retryable": True,
+            }
+
+        if verify:
+            time.sleep(0.8)
+            if internet_reachable(timeout=2):
+                return {
+                    "success": False,
+                    "message": "注销请求返回成功，但外网仍可访问，注销可能未生效",
+                    "raw": text,
+                    "retryable": True,
+                }
+
+        return {"success": True, "message": "注销成功", "raw": text}
 
     except Exception as e:
-        return {"success": False, "message": f"注销失败: {e}", "raw": ""}
+        return {"success": False, "message": f"注销失败: {e}", "raw": "", "retryable": True}
 
 
 # ==================== 开机自启 ====================

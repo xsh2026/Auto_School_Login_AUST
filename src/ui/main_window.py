@@ -2,320 +2,1049 @@
 主窗口 — 标签页切换：登录页 / 配置页
 """
 
+import os
+import sys
 import threading
+import time
 import datetime
+import concurrent.futures
+import tkinter as tk
 import customtkinter as ctk
 from tkinter import messagebox
 
 from core.login import (
     build_login_url, send_login_request, send_logout_request,
-    set_auto_start, is_auto_start_enabled, is_auto_start_silent,
+    set_auto_start, is_auto_start_enabled, is_auto_start_silent, mask_url,
+    check_portal_online,
 )
 from core.config import load_config, save_config, ISP_LABELS
+from ui.hud_splash import HudSplash
+from ui.hud_widgets import HudActivityBar, HudButton, HudPulse
+from ui.window_utils import center_window_native
+
+
+# 外网检测线程池：DNS 解析可能长时间挂起，用线程池 + 硬超时约束总耗时
+_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="probe")
+
+# 图形界面启动自动登录失败后的有限重试
+_AUTO_RETRY_LIMIT = 5
+_AUTO_RETRY_DELAY_MS = 20000
+
+# 后台持续监测参数
+_MONITOR_INTERVAL_MS = 30000       # 正常在线时每 30 秒检测一次
+_MONITOR_RETRY_MAX_MS = 300000     # 失败后最长 5 分钟重试一次
+_MONITOR_FAST_MS = 1000            # 启动/刚开启监测后的首次检测延迟
+_MONITOR_QUICK_RETRY_MS = 3000     # 遇到其他操作占用时稍后再查
+_MONITOR_GHOST_LIMIT = 3           # 连续幽灵会话自动重连上限
+_MONITOR_WINDOW_WAKE_MAX_MS = 60000  # 时段外最长每 60 秒检查一次是否到点
+_MONITOR_MANUAL_GUARD_SECONDS = 90    # 最近多久内有键鼠操作视为可能手动断开
+_TIME_OPTIONS = [f"{hour:02d}:{minute:02d}"
+                 for hour in range(24) for minute in (0, 30)]
+
+
+def _user_idle_seconds():
+    """Return Windows keyboard/mouse idle seconds, or None if unavailable."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        tick = ctypes.windll.kernel32.GetTickCount()
+        idle_ms = (tick - info.dwTime) & 0xFFFFFFFF
+        return idle_ms / 1000.0
+    except Exception:
+        return None
+
+# --------------------------------------------------------------------------- #
+# Palette — (warm light, deep graphite) tuples let CustomTkinter switch live.
+# --------------------------------------------------------------------------- #
+_PALETTE = {
+    # HUD theme pair: "daylight paper" / "tactical graphite".
+    "bg": ("#e3ded4", "#0a0b0d"),
+    "banner": ("#dfd9ce", "#0d0f12"),
+    "hud_grid": ("#d5cec1", "#171a1e"),
+    "surface": ("#f1ede4", "#111419"),
+    "surface_2": ("#e8e2d7", "#171b21"),
+    "line": ("#c9c1b2", "#2a2e35"),
+    "line_soft": ("#d8d1c4", "#20242b"),
+    "text": ("#1a1815", "#f2eee6"),
+    "text_soft": ("#474237", "#c4bfb5"),
+    "muted": ("#6e6659", "#93908a"),
+    "faint": ("#80776a", "#71757d"),
+    "accent": ("#43517f", "#8d9cff"),
+    "accent_2": ("#1b6f74", "#78d9d2"),
+    "metal": ("#8f6b32", "#d8b67e"),
+    "metal_line": ("#b29565", "#5f523c"),
+    "danger": ("#9b3c45", "#ff8f9f"),
+    "danger_hover": ("#7e2f37", "#e07a8a"),
+    "good": ("#237a58", "#63e6b0"),
+    "warn": ("#8c6625", "#ffcf77"),
+    "primary": ("#b38a4d", "#d8b67e"),
+    "primary_hover": ("#9e783e", "#ead2aa"),
+    "primary_text": ("#15120d", "#17140f"),
+    "ghost": ("#e9e3d9", "#181c22"),
+    "ghost_hover": ("#ddd6c9", "#222831"),
+    "field": ("#f8f4ec", "#0e1115"),
+    "field_border": ("#c9c1b2", "#2a3038"),
+    "console_bg": ("#0a0c0f", "#07090c"),
+    "console_border": ("#2a2e35", "#1e2229"),
+    "console_text": ("#ebe6dc", "#e8e3d9"),
+    "console_muted": ("#908a80", "#8a909a"),
+    "tab_sel": ("#b38a4d", "#d8b67e"),
+    "tab_sel_text": ("#15120d", "#17140f"),
+    "tab_text": ("#5d574e", "#a5a29b"),
+    "tab_hover": ("#e4ddd3", "#1b2027"),
+    "scroll": ("#c9c1b4", "#343a43"),
+    "scroll_hover": ("#a2814f", "#5b6472"),
+}
+
+_STATUS_COLORS = {
+    "gray": ("#6e6659", "#93908a"),
+    "#FFA500": ("#8c6625", "#ffcf77"),
+    "#2CC985": ("#237a58", "#63e6b0"),
+    "#FF6B6B": ("#9b3c45", "#ff8f9f"),
+}
+
+
+class _TabFacade:
+    """Small compatibility shim so legacy `self.tabview.set(...)` calls still work."""
+
+    def __init__(self, window):
+        self._window = window
+
+    def set(self, value):
+        self._window._select_tab(value)
+
+    def get(self):
+        return self._window._active_tab
+
+
+def _fetch_http(url: str, timeout: int):
+    """实际执行 HTTP 请求（跑在探测线程池里，可能因 DNS 挂起）。返回 (ok, content)。"""
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        content = resp.read(1000).decode("utf-8", errors="replace")
+        resp.close()
+        return True, content
+    except Exception:
+        return False, ""
+
+
+def _fetch_http_bounded(url: str, timeout: int = 4, hard_timeout: int = 5):
+    """带硬超时的 HTTP 请求：即使 DNS 解析挂起，也不会超过 hard_timeout。返回 (ok, content)。"""
+    future = _PROBE_POOL.submit(_fetch_http, url, timeout)
+    try:
+        return future.result(timeout=hard_timeout)
+    except Exception:
+        return False, ""
 
 
 class MainWindow(ctk.CTk):
-    def __init__(self):
-        super().__init__()
+    ENABLE_STARTUP_HUD = True
+
+    def __init__(self, start_minimized: bool = False):
+        # Theme must be chosen before widgets are created so tuple colors bind correctly.
+        initial_cfg = load_config()
+        theme = initial_cfg.get("ui_theme", "dark")
+        self._theme = theme if theme in ("light", "dark") else "dark"
+        self._start_minimized = bool(start_minimized)
+        ctk.set_appearance_mode(self._theme)
+        ctk.set_default_color_theme("blue")
+
+        super().__init__(fg_color=_PALETTE["bg"])
 
         self.title("AUST 校园网自动登录")
-        self.geometry("520x460")
-        self.minsize(480, 420)
-
-        ctk.set_appearance_mode("system")
-        ctk.set_default_color_theme("blue")
+        self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        self._set_window_icon()
+        self.geometry("600x620")
+        self.minsize(560, 580)
 
         self._is_logged_in = False
         self._diag_mode = False  # 诊断模式开关
+        self._busy = False       # 是否有操作（登录/注销/重连/刷新）在进行
         self._check_timer_id = None
         self._auto_save_timer_id = None  # 自动保存防抖定时器
+        self._auto_retry_timer_id = None  # 启动自动登录失败后的重试定时器
+        self._auto_retry_count = 0
+        self._active_tab = "登录"
+        self._hud = None
+        self._startup_started = False
+        self._current_op = None          # login / logout / reconnect / refresh
+        self._pending_login = False      # 注销/刷新期间点击登录时排队
+        self._pending_timer_id = None
+        self._manual_action_started = False
+        # unknown / online / offline / ghost — guards redundant login/logout.
+        self._connection_state = "unknown"
+        self._fx_timer_id = None
+        self._fx_phase = 0.0
+        self._fx_last_time = None
+        self._fx_blink_state = None
+        self._pulse_widgets = []
+        self._activity_bar = None
+        self._network_probe_active = False
+        self._diag_jobs = 0
+        # Background monitoring state
+        self._background_monitor = bool(initial_cfg.get("background_monitor", False))
+        self._monitor_timer_id = None
+        self._monitor_checking = False
+        self._monitor_epoch = 0
+        self._monitor_paused = False
+        self._monitor_suspended = False
+        self._monitor_suspend_reason = ""
+        self._monitor_failures = 0
+        self._monitor_ghost_streak = 0
+        self._monitor_schedule_enabled = bool(
+            initial_cfg.get("monitor_schedule_enabled", False))
+        self._monitor_start_time = initial_cfg.get("monitor_start_time", "08:00")
+        self._monitor_end_time = initial_cfg.get("monitor_end_time", "22:00")
+        self._monitor_manual_logout_guard = bool(
+            initial_cfg.get("monitor_manual_logout_guard", True))
+        self._monitor_window_was_open = None
+        self._monitor_seen_online = False
+        self._monitor_pause_reason = "手动注销"
+        self._quitting = False
 
         self._build_ui()
         self._load_config()
 
-        # 启动时检测网络状态（一次性）
-        self.after(1000, self._check_network_once)
+        if self._start_minimized:
+            self.withdraw()
+            self.after(80, self._start_background_window)
+        elif self._hud_enabled():
+            self.withdraw()
+            self.after(120, self._start_hud)
+        else:
+            self.after(80, self._center_window)
+            self.after(220, self._start_hud_fx)
+            self.after(1000, self._begin_network_checks)
 
-        # 启动后自动登录（未登录且有配置时）
-        self.after(1500, self._auto_login_on_startup)
+    # ---- startup HUD / window lifecycle --------------------------------- #
+
+    def _set_window_icon(self):
+        candidates = []
+        bundle_dir = getattr(sys, "_MEIPASS", None)
+        if bundle_dir:
+            candidates.append(os.path.join(bundle_dir, "src", "assets", "icon.ico"))
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        candidates.append(os.path.join(project_root, "src", "assets", "icon.ico"))
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    self.iconbitmap(path)
+                    return
+                except Exception:
+                    continue
+
+    def _hud_enabled(self) -> bool:
+        if not self.ENABLE_STARTUP_HUD:
+            return False
+        return os.environ.get("AUST_SKIP_SPLASH", "").strip().lower() not in ("1", "true", "yes", "on")
+
+    def _start_hud(self):
+        if self._hud is not None:
+            return
+        try:
+            self._hud = HudSplash(self, on_complete=self._on_hud_done)
+        except Exception:
+            self._hud = None
+            self.deiconify()
+            self._center_window()
+            self.after(120, self._start_hud_fx)
+            self.after(300, self._begin_network_checks)
+            return
+        # Watchdog: if the splash callback is ever lost, still reveal the app.
+        self.after(6000, self._ensure_main_visible)
+
+    def _ensure_main_visible(self):
+        if self.state() != "withdrawn":
+            return
+        if self._hud is not None:
+            try:
+                self._hud.destroy()
+            except Exception:
+                pass
+            self._hud = None
+        self._on_hud_done()
+
+    def _on_hud_done(self):
+        self._hud = None
+        self.deiconify()
+        self._center_window()
+        self.lift()
+        try:
+            self.focus_force()
+        except Exception:
+            pass
+        self.after(100, self._start_hud_fx)
+        self.after(360, self._begin_network_checks)
+
+    def _start_background_window(self):
+        """开机后台启动：不播放 HUD，直接最小化到任务栏并开始监测。"""
+        try:
+            self.deiconify()
+            self._center_window()
+            self.update_idletasks()
+            self.iconify()
+        except Exception:
+            pass
+        self.after(100, self._start_hud_fx)
+        self.after(360, self._begin_network_checks)
+
+    def _on_window_close(self):
+        """关闭窗口：后台监测开启时让用户选择最小化或退出。"""
+        if not self._background_monitor or self._quitting:
+            self._quitting = True
+            self.destroy()
+            return
+        choice = messagebox.askyesnocancel(
+            "后台持续监测",
+            "后台持续监测已开启。\n\n"
+            "是：最小化到任务栏，继续检测并自动重连\n"
+            "否：退出程序并停止后台监测\n"
+            "取消：返回程序",
+            parent=self)
+        if choice is None:
+            return
+        if choice:
+            self.iconify()
+            self._log("已最小化到后台，继续保持监测")
+            return
+        self._quitting = True
+        self.destroy()
+
+    def _start_hud_fx(self):
+        if self._fx_timer_id is not None:
+            return
+        self._fx_phase = 0.0
+        self._fx_last_time = time.perf_counter()
+        self._fx_blink_state = None
+        self._animate_hud_fx()
+
+    def _animate_hud_fx(self):
+        self._fx_timer_id = None
+        now = time.perf_counter()
+        dt = 0.0156 if self._fx_last_time is None else max(
+            0.0, min(0.12, now - self._fx_last_time))
+        self._fx_last_time = now
+        self._fx_phase = (self._fx_phase + dt) % 11.0
+        try:
+            band = self._hud_band
+            width = band.winfo_width()
+            if width >= 80 and band.winfo_exists():
+                x = -18 + (width + 36) * (self._fx_phase / 11.0)
+                # A narrow stippled scan band sweeping across the HUD header.
+                band.coords("hudscan", x, 6, x + 9, 64)
+                blink_on = (self._fx_phase % 1.2) < 0.6
+                if blink_on != self._fx_blink_state:
+                    self._fx_blink_state = blink_on
+                    band.itemconfigure(
+                        "hudblink",
+                        fill=self._raw("accent_2") if blink_on else self._raw("metal_line"))
+            for pulse in self._pulse_widgets:
+                pulse.advance(dt)
+            busy = bool(
+                self._busy or self._network_probe_active
+                or self._diag_jobs > 0 or self._auto_retry_timer_id
+                or self._monitor_checking)
+            if self._activity_bar is not None:
+                self._activity_bar.set_active(busy)
+                if busy:
+                    self._activity_bar.advance(dt)
+        except Exception:
+            pass
+        if self.winfo_exists():
+            self._fx_timer_id = self.after(8, self._animate_hud_fx)
+
+    def _begin_network_checks(self):
+        if self._startup_started:
+            return
+        self._startup_started = True
+        self._check_network_once()
+
+    def _center_window(self):
+        if center_window_native(self, offset_y=0):
+            return
+        try:
+            self.update_idletasks()
+            width = self.winfo_width()
+            height = self.winfo_height()
+            x = max(0, (self.winfo_screenwidth() - width) // 2)
+            y = max(0, (self.winfo_screenheight() - height) // 2 - 18)
+            self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
 
     def destroy(self):
         """窗口关闭时清理"""
+        self._quitting = True
+        if self._monitor_timer_id:
+            try:
+                self.after_cancel(self._monitor_timer_id)
+            except Exception:
+                pass
+            self._monitor_timer_id = None
+        if self._hud is not None:
+            try:
+                self._hud.destroy()
+            except Exception:
+                pass
+            self._hud = None
         if self._check_timer_id:
             self.after_cancel(self._check_timer_id)
         if self._auto_save_timer_id:
             self.after_cancel(self._auto_save_timer_id)
+        if self._auto_retry_timer_id:
+            self.after_cancel(self._auto_retry_timer_id)
+        if self._pending_timer_id:
+            try:
+                self.after_cancel(self._pending_timer_id)
+            except Exception:
+                pass
+        if self._fx_timer_id:
+            try:
+                self.after_cancel(self._fx_timer_id)
+            except Exception:
+                pass
         super().destroy()
 
     def _check_network_once(self):
-        """启动时检测外网是否可访问"""
+        """启动时检测外网是否可访问（后台线程，避免阻塞 UI）"""
+        self._network_probe_active = True
         self._set_status("检测中...", "#FFA500")
-        self.update_idletasks()
 
-        try:
-            import urllib.request
+        def _run():
+            try:
+                logged_in, logs = self._probe_network()
+            except Exception as e:
+                logged_in, logs = False, [f"检测出错: {str(e)[:80]}"]
+            self.after(0, lambda: self._handle_startup_probe(logged_in, logs))
 
-            portal_keywords = [
-                "10.255.0.19", "Dr.COM", "请输入账号", "登录密码",
-                "教职工请选择", "学生请选择", "运营商出口登录",
-            ]
+        threading.Thread(target=_run, daemon=True).start()
 
-            req = urllib.request.Request("http://www.baidu.com", headers={"User-Agent": "Mozilla/5.0"})
-            resp = urllib.request.urlopen(req, timeout=4)
-            content = resp.read(1000).decode("utf-8", errors="replace")
-            resp.close()
+    def _handle_startup_probe(self, logged_in: bool, logs: list):
+        """启动探测完成后：已在线则跳过自动登录，否则尝试自动登录。"""
+        self._network_probe_active = False
+        # 启动探测最多可能持续十几秒；如果期间用户已经手动登录/刷新，
+        # 不要把过期的探测结果覆盖到更新的状态上。
+        if self._manual_action_started or self._busy or self._is_logged_in:
+            self._log("启动探测完成，但期间已有手动操作或在线状态，跳过过期结果")
+            if self._monitor_is_active():
+                self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            return
+        self._apply_network_state(logged_in, logs)
+        if logged_in:
+            self._log("启动检测：当前已在线，跳过自动登录")
+            if self._monitor_is_active():
+                self._monitor_failures = 0
+                self._monitor_ghost_streak = 0
+                self._schedule_monitor()
+            return
+        if self._monitor_is_active():
+            self._log("启动检测：当前未登录，后台监测将自动尝试登录")
+            self._schedule_monitor(_MONITOR_FAST_MS)
+            return
+        self._auto_login_on_startup()
 
-            is_portal = any(kw in content for kw in portal_keywords)
-            if is_portal:
-                self._is_logged_in = False
-                self._set_status("未登录", "gray")
-                self._log("外网被劫持，未登录校园网")
+    def _probe_network(self):
+        """
+        检测外网是否可访问（纯网络 I/O，必须在后台线程执行）。
+        依次尝试多个外网站点，若响应内容被校园网门户劫持则判定为未登录。
+        返回 (logged_in, logs)。
+        """
+        cfg = load_config()
+        if cfg.get("isp") == "student_free":
+            status = check_portal_online(cfg.get("server", ""))
+            logs = ["校内免费资源模式：查询校内认证状态（chkstatus）"]
+            if status.get("online") is True:
+                logs.append("  chkstatus → 已在线")
+                return True, logs
+            if status.get("online") is False:
+                logs.append(f"  chkstatus → 未在线（result={status.get('result')}）")
             else:
-                self._is_logged_in = True
-                self._set_status("已登录 ✓", "#2CC985")
-                self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
-                self._log("外网正常，校园网已连接")
-        except Exception as e:
+                logs.append(f"  chkstatus → 无法确认：{status.get('error', '')}")
+            return False, logs
+
+        portal_keywords = [
+            "10.255.0.19", "Dr.COM", "请输入账号", "登录密码",
+            "教职工请选择", "学生请选择", "运营商出口登录",
+        ]
+
+        test_urls = [
+            "http://www.baidu.com",
+            "http://www.qq.com",
+            "http://www.bilibili.com",
+        ]
+
+        logs = []
+        for url in test_urls:
+            ok, content = _fetch_http_bounded(url, timeout=4, hard_timeout=5)
+            if not ok:
+                logs.append(f"  {url} → 连接失败")
+                continue
+
+            # 判断是否是校园网门户劫持页面
+            if any(kw in content for kw in portal_keywords):
+                logs.append(f"  {url} → 被劫持到门户页")
+                continue
+
+            logs.append(f"  {url} → 可访问")
+            return True, logs
+
+        return False, logs
+
+    def _apply_network_state(self, logged_in: bool, logs: list):
+        """在 UI 线程应用网络检测结果（只更新状态和日志，不碰按钮）"""
+        try:
+            free_mode = load_config().get("isp") == "student_free"
+        except Exception:
+            free_mode = False
+        for line in logs:
+            self._log(line)
+        if logged_in:
+            self._is_logged_in = True
+            self._connection_state = "online"
+            self._monitor_seen_online = True
+            self._set_status("已登录 ✓", "#2CC985")
+            self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
+            self._log("→ 校内认证在线，免费资源已连接" if free_mode
+                      else "→ 外网正常，校园网已连接")
+        else:
             self._is_logged_in = False
+            self._connection_state = "offline"
             self._set_status("未登录", "gray")
-            self._log(f"外网不可达 ({str(e)[:50]})")
+            self._log("→ 校内认证离线，未连接校园网" if free_mode
+                      else "→ 外网不可访问或被劫持，未登录校园网")
 
     def _on_refresh(self):
-        """
-        刷新按钮：检测外网是否可以访问。
-        依次尝试访问多个外网站点，如果响应内容被校园网门户劫持则判定为未登录。
-        """
-        self.btn_refresh.configure(state="disabled", text="检测中")
+        """刷新按钮：检测外网是否可以访问（后台线程，避免阻塞 UI）"""
+        self._manual_action_started = True
+        if self._diag_mode:
+            self._diag_wrap_refresh()
+            return
+        if self._busy:
+            return  # 已有操作在进行，忽略本次刷新
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
+        self._auto_retry_count = 0
+        self._cancel_auto_retry()
+
+        self._current_op = "refresh"
+        self._set_buttons_enabled(False)
+        self.btn_refresh.configure(text="检测中")
         self._set_status("检测中...", "#FFA500")
         self._log("正在检测外网...")
         self.update_idletasks()
 
-        try:
-            import urllib.request
-            import urllib.error
+        def _run():
+            try:
+                logged_in, logs = self._probe_network()
+            except Exception as e:
+                logged_in, logs = False, [f"检测出错: {str(e)[:80]}"]
+            self.after(0, lambda: self._finish_network_check(logged_in, logs))
 
-            portal_keywords = [
-                "10.255.0.19",
-                "Dr.COM",
-                "请输入账号",
-                "登录密码",
-                "教职工请选择",
-                "学生请选择",
-                "运营商出口登录",
-            ]
+        threading.Thread(target=_run, daemon=True).start()
 
-            test_urls = [
-                "http://www.baidu.com",
-                "http://www.qq.com",
-                "http://www.bilibili.com",
-            ]
-
-            logged_in = False
-            for url in test_urls:
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    resp = urllib.request.urlopen(req, timeout=4)
-                    content = resp.read(1000).decode("utf-8", errors="replace")
-                    resp.close()
-
-                    # 判断是否是校园网门户劫持页面
-                    is_portal = any(kw in content for kw in portal_keywords)
-                    if is_portal:
-                        self._log(f"  {url} → 被劫持到门户页")
-                        continue
-
-                    self._log(f"  {url} → 可访问")
-                    logged_in = True
-                    break
-
-                except urllib.error.URLError as e:
-                    self._log(f"  {url} → 连接失败")
-                    continue
-                except Exception:
-                    continue
-
+    def _finish_network_check(self, logged_in: bool, logs: list):
+        """刷新完成：应用结果并恢复按钮"""
+        self._apply_network_state(logged_in, logs)
+        self._set_buttons_enabled(True)
+        self.btn_refresh.configure(text="刷新")
+        if self._monitor_is_active():
             if logged_in:
-                self._is_logged_in = True
-                self._set_status("已登录 ✓", "#2CC985")
-                self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
-                self._log("→ 外网正常，校园网已连接")
+                self._monitor_failures = 0
+                self._monitor_ghost_streak = 0
+                self._schedule_monitor()
             else:
-                self._is_logged_in = False
-                self._set_status("未登录", "gray")
-                self._log("→ 外网不可访问或被劫持，未登录校园网")
-
-        except Exception as e:
-            self._is_logged_in = False
-            self._set_status("检测失败", "#FF6B6B")
-            self._log(f"检测出错: {e}")
-
-        self.btn_refresh.configure(state="normal", text="刷新")
+                self._schedule_monitor(_MONITOR_FAST_MS)
 
     # ==================== 构建界面 ====================
 
+    def _raw(self, key):
+        pair = _PALETTE.get(key)
+        if isinstance(pair, tuple):
+            return pair[0] if self._theme == "light" else pair[1]
+        return pair or "#000000"
+
     def _build_ui(self):
-        # 顶部标题
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=20, pady=(18, 5))
-        ctk.CTkLabel(header, text="🏫 AUST 校园网自动登录",
-                     font=ctk.CTkFont(size=20, weight="bold")).pack()
+        self.configure(fg_color=_PALETTE["bg"])
 
-        # 标签页
-        self.tabview = ctk.CTkTabview(self, width=460, height=330)
-        self.tabview.pack(fill="both", expand=True, padx=20, pady=(8, 12))
+        shell = ctk.CTkFrame(self, fg_color=_PALETTE["bg"])
+        shell.pack(fill="both", expand=True, padx=16, pady=(12, 14))
 
-        self.tab_login = self.tabview.add("登录")
-        self.tab_config = self.tabview.add("配置")
+        # ---- HUD masthead (Canvas; echoes the boot splash) ----
+        self._hud_band = tk.Canvas(
+            shell, height=70, highlightthickness=0, bd=0, bg=self._raw("bg"))
+        self._hud_band.pack(fill="x", pady=(0, 8))
+        self._hud_band.bind("<Configure>", lambda event: self._draw_hud_band())
+        self._draw_hud_band()
 
-        # 监听标签页切换
-        self.tabview._segmented_button.configure(command=self._on_tab_changed)
+        # ---- tabs + theme switch ----
+        nav = ctk.CTkFrame(shell, fg_color=_PALETTE["bg"])
+        nav.pack(fill="x", pady=(0, 8))
+        self.tab_buttons = {}
+        for name, index in (("登录", "01"), ("配置", "02")):
+            button = HudButton(
+                nav, colors=self._raw, bg_key="bg",
+                text=f"{index} / {name}", width=108, height=38,
+                shape="tab", variant="tab", font_size=11,
+                command=lambda value=name: self._select_tab(value))
+            button.pack(side="left", padx=(0, 6))
+            self.tab_buttons[name] = button
+        self.btn_theme = HudButton(
+            nav, colors=self._raw, bg_key="bg",
+            text=("☾ 深色" if self._theme == "light" else "☀ 暖白"),
+            width=98, height=36, shape="slant", variant="outline", font_size=11,
+            command=self._toggle_theme)
+        self.btn_theme.pack(side="right")
+
+        # ---- content surface ----
+        self._tab_host = ctk.CTkFrame(
+            shell, fg_color=_PALETTE["surface"], corner_radius=3,
+            border_width=1, border_color=_PALETTE["line"])
+        self._tab_host.pack(fill="both", expand=True)
+        self.tab_login = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
+        self.tab_config = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
+        self.tabview = _TabFacade(self)
 
         self._build_login_tab()
         self._build_config_tab()
-
-        # 默认显示登录页
-        self.tabview.set("登录")
+        self._select_tab("登录")
 
     def _build_login_tab(self):
-        tab = self.tab_login
+        wrap = ctk.CTkFrame(self.tab_login, fg_color=_PALETTE["surface"])
+        wrap.pack(fill="both", expand=True, padx=16, pady=(14, 14))
 
-        # 状态栏
-        status_frame = ctk.CTkFrame(tab)
-        status_frame.pack(fill="x", padx=12, pady=(10, 8))
+        status_card = ctk.CTkFrame(
+            wrap, fg_color=_PALETTE["surface_2"], corner_radius=2,
+            border_width=1, border_color=_PALETTE["line_soft"])
+        status_card.pack(fill="x", pady=(0, 6))
 
-        ctk.CTkLabel(status_frame, text="状态:", font=ctk.CTkFont(weight="bold")).pack(
-            side="left", padx=(12, 4), pady=10)
-        self.lbl_status = ctk.CTkLabel(status_frame, text="未登录", text_color="gray")
-        self.lbl_status.pack(side="left", pady=10)
+        self._activity_bar = HudActivityBar(
+            wrap, colors=self._raw, bg_key="surface", height=18)
+        self._activity_bar.pack(fill="x", pady=(0, 10))
 
-        ctk.CTkLabel(status_frame, text="上次:", font=ctk.CTkFont(weight="bold")).pack(
-            side="left", padx=(18, 4), pady=10)
-        self.lbl_last = ctk.CTkLabel(status_frame, text="--", text_color="gray")
-        self.lbl_last.pack(side="left", pady=10)
+        left = ctk.CTkFrame(status_card, fg_color=_PALETTE["surface_2"])
+        left.pack(side="left", fill="y", padx=(14, 8), pady=10)
+        ctk.CTkLabel(
+            left, text="// CONNECTION STATUS", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=8),
+            text_color=_PALETTE["metal"]).pack(anchor="w")
+        status_row = ctk.CTkFrame(left, fg_color=_PALETTE["surface_2"])
+        status_row.pack(anchor="w", pady=(2, 0))
+        self.lbl_status_dot = HudPulse(
+            status_row, colors=self._raw, theme_getter=lambda: self._theme,
+            bg_key="surface_2", size=16, color=_STATUS_COLORS["gray"])
+        self.lbl_status_dot.pack(side="left", padx=(0, 6))
+        self._pulse_widgets.append(self.lbl_status_dot)
+        self.lbl_status = ctk.CTkLabel(
+            status_row, text="未登录", text_color=_STATUS_COLORS["gray"],
+            font=ctk.CTkFont(size=17, weight="bold"))
+        self.lbl_status.pack(side="left")
 
-        # 刷新按钮
-        self.btn_refresh = ctk.CTkButton(
-            status_frame, text="刷新", width=50, height=28,
-            font=ctk.CTkFont(size=12), command=self._on_refresh)
-        self.btn_refresh.pack(side="right", padx=(0, 4), pady=6)
+        right = ctk.CTkFrame(status_card, fg_color=_PALETTE["surface_2"])
+        right.pack(side="right", padx=(6, 12), pady=8)
+        last_row = ctk.CTkFrame(right, fg_color=_PALETTE["surface_2"])
+        last_row.pack(anchor="e", pady=(0, 7))
+        ctk.CTkLabel(
+            last_row, text="上次", font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["faint"]).pack(side="left", padx=(0, 6))
+        self.lbl_last = ctk.CTkLabel(
+            last_row, text="--", font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=_PALETTE["text_soft"])
+        self.lbl_last.pack(side="left")
 
-        # 诊断按钮（切换诊断模式）
-        self.btn_diag = ctk.CTkButton(
-            status_frame, text="诊断", width=50, height=28,
-            font=ctk.CTkFont(size=12), fg_color="gray", hover_color="#555",
+        tool_row = ctk.CTkFrame(right, fg_color=_PALETTE["surface_2"])
+        tool_row.pack(anchor="e")
+        self.lbl_diag = ctk.CTkLabel(
+            tool_row, text="", text_color=_PALETTE["danger"],
+            font=ctk.CTkFont(size=10, weight="bold"))
+        self.lbl_diag.pack(side="left", padx=(0, 6))
+        self.btn_diag = HudButton(
+            tool_row, colors=self._raw, bg_key="surface_2",
+            text="诊断", width=78, height=34, shape="mini", variant="ghost",
+            font_size=11,
             command=self._toggle_diag_mode)
-        self.btn_diag.pack(side="right", padx=(0, 0), pady=6)
+        self.btn_diag.pack(side="left", padx=(0, 6))
+        self.btn_refresh = HudButton(
+            tool_row, colors=self._raw, bg_key="surface_2",
+            text="刷新", width=62, height=34, shape="mini", variant="ghost",
+            font_size=11,
+            command=self._on_refresh)
+        self.btn_refresh.pack(side="left")
 
-        # 诊断模式指示灯标签
-        self.lbl_diag = ctk.CTkLabel(status_frame, text="", text_color="red",
-                                      font=ctk.CTkFont(size=10, weight="bold"))
-        self.lbl_diag.pack(side="right", padx=(0, 3), pady=10)
+        # ---- primary actions ----
+        actions = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
+        actions.pack(fill="x", pady=(0, 8))
+        actions.grid_columnconfigure(0, weight=1)
+        actions.grid_columnconfigure(1, weight=1)
 
-        # 按钮区
-        btn_frame = ctk.CTkFrame(tab, fg_color="transparent")
-        btn_frame.pack(pady=(8, 10))
+        self.btn_login = HudButton(
+            actions, colors=self._raw, bg_key="surface",
+            text="▸  一键登录", height=52, shape="chamfer", variant="primary",
+            font_size=14, cut=14, command=self._on_login)
+        self.btn_login.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
-        self.btn_login = ctk.CTkButton(
-            btn_frame, text="一键登录", width=140, height=44,
-            font=ctk.CTkFont(size=16, weight="bold"),
-            fg_color="#2CC985", hover_color="#229E6A",
-            command=self._on_login)
-        self.btn_login.grid(row=0, column=0, padx=10)
+        self.btn_logout = HudButton(
+            actions, colors=self._raw, bg_key="surface",
+            text="×  一键注销", height=52, shape="chamfer_alt", variant="danger",
+            font_size=14, cut=14, command=self._on_logout)
+        self.btn_logout.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-        self.btn_logout = ctk.CTkButton(
-            btn_frame, text="一键注销", width=140, height=44,
-            font=ctk.CTkFont(size=16, weight="bold"),
-            fg_color="#FF6B6B", hover_color="#D94F4F",
-            command=self._on_logout)
-        self.btn_logout.grid(row=0, column=1, padx=10)
+        self.btn_reconnect = HudButton(
+            wrap, colors=self._raw, bg_key="surface",
+            text="↻  强制重连", height=42, shape="slant", variant="outline",
+            font_size=12, cut=11, command=self._on_reconnect)
+        self.btn_reconnect.pack(fill="x", pady=(0, 12))
 
-        # 日志区
-        ctk.CTkLabel(tab, text="运行日志:", anchor="w",
-                     font=ctk.CTkFont(weight="bold")).pack(fill="x", padx=12, pady=(4, 0))
+        # ---- terminal log ----
+        log_head = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
+        log_head.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(
+            log_head, text="//", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
+            text_color=_PALETTE["metal"]).pack(side="left", padx=(0, 6))
+        ctk.CTkLabel(
+            log_head, text="运行日志", anchor="w",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=_PALETTE["text"]).pack(side="left")
+        log_pulse = HudPulse(
+            log_head, colors=self._raw, theme_getter=lambda: self._theme,
+            bg_key="surface", size=9, color=_STATUS_COLORS["#2CC985"])
+        log_pulse.pack(side="right", padx=(6, 0), pady=(4, 0))
+        self._pulse_widgets.append(log_pulse)
+        ctk.CTkLabel(
+            log_head, text="SESSION LOG", anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=8),
+            text_color=_PALETTE["faint"]).pack(side="right", pady=(2, 0))
 
         self.log_text = ctk.CTkTextbox(
-            tab, height=130, font=ctk.CTkFont(family="Consolas", size=12))
-        self.log_text.pack(fill="both", expand=True, padx=12, pady=(4, 10))
+            wrap, height=170, corner_radius=2, border_width=1,
+            border_color=_PALETTE["console_border"],
+            fg_color=_PALETTE["console_bg"], text_color=_PALETTE["console_text"],
+            scrollbar_button_color=_PALETTE["scroll"],
+            scrollbar_button_hover_color=_PALETTE["scroll_hover"],
+            font=ctk.CTkFont(family="Consolas", size=11))
+        self.log_text.pack(fill="both", expand=True)
         self._log("程序已启动，请先配置账号信息。")
 
     def _build_config_tab(self):
-        tab = self.tab_config
+        wrap = ctk.CTkFrame(self.tab_config, fg_color=_PALETTE["surface"])
+        wrap.pack(fill="both", expand=True, padx=16, pady=(12, 10))
 
-        # 标题
-        ctk.CTkLabel(tab, text="校园网登录配置",
-                     font=ctk.CTkFont(size=18, weight="bold")).pack(pady=(15, 10))
+        head = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
+        head.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(
+            head, text="登录配置", anchor="w",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color=_PALETTE["text"]).pack(side="left")
+        ctk.CTkLabel(
+            head, text="LOCAL PROFILE", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=8),
+            text_color=_PALETTE["faint"]).pack(side="left", padx=(10, 0), pady=(4, 0))
+        self.btn_save = HudButton(
+            head, colors=self._raw, bg_key="surface",
+            text="▣  保存配置", width=112, height=34, shape="chamfer",
+            variant="primary", font_size=11, command=self._on_save)
+        self.btn_save.pack(side="right")
 
-        form = ctk.CTkFrame(tab)
-        form.pack(fill="both", expand=True, padx=15, pady=5)
-
-        # 账号
-        ctk.CTkLabel(form, text="账号:", anchor="w").grid(
-            row=0, column=0, sticky="w", padx=15, pady=(15, 5))
-        self.entry_user = ctk.CTkEntry(form, placeholder_text="请输入校园网账号")
-        self.entry_user.grid(row=0, column=1, sticky="ew", padx=15, pady=(15, 5))
-        self.entry_user.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
-
-        # 密码（带显示/隐藏切换）
-        ctk.CTkLabel(form, text="密码:", anchor="w").grid(
-            row=1, column=0, sticky="w", padx=15, pady=5)
-        pw_frame = ctk.CTkFrame(form, fg_color="transparent")
-        pw_frame.grid(row=1, column=1, sticky="ew", padx=15, pady=5)
-        pw_frame.grid_columnconfigure(0, weight=1)
-
-        self.entry_pw = ctk.CTkEntry(pw_frame, placeholder_text="请输入密码", show="●")
-        self.entry_pw.grid(row=0, column=0, sticky="ew")
-        self.entry_pw.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
-        self.btn_toggle_pw = ctk.CTkButton(
-            pw_frame, text="👁", width=36, command=self._toggle_password)
-        self.btn_toggle_pw.grid(row=0, column=1, padx=(5, 0))
-
-        # 运营商
-        ctk.CTkLabel(form, text="运营商:", anchor="w").grid(
-            row=2, column=0, sticky="w", padx=15, pady=5)
-        self.combo_isp = ctk.CTkComboBox(form, values=list(ISP_LABELS.values()),
-                                          command=lambda _: self._schedule_auto_save())
-        self.combo_isp.grid(row=2, column=1, sticky="ew", padx=15, pady=5)
-
-        # 服务器地址
-        ctk.CTkLabel(form, text="服务器:", anchor="w").grid(
-            row=3, column=0, sticky="w", padx=15, pady=5)
-        self.entry_server = ctk.CTkEntry(form, placeholder_text="10.255.0.19")
-        self.entry_server.grid(row=3, column=1, sticky="ew", padx=15, pady=5)
-        self.entry_server.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
-
-        # 开机自启
-        self.switch_auto = ctk.CTkSwitch(form, text="开机自动启动本程序",
-                                         command=self._on_auto_start_changed)
-        self.switch_auto.grid(row=4, column=0, columnspan=2, sticky="w", padx=15, pady=(10, 5))
-
-        # 静默自启
-        self.switch_silent = ctk.CTkSwitch(form, text="开机自启动不显示此窗口",
-                                           command=self._on_silent_start_changed)
-        self.switch_silent.grid(row=5, column=0, columnspan=2, sticky="w", padx=15, pady=(0, 0))
-
-        # 说明文字
-        self.lbl_silent_hint = ctk.CTkLabel(form,
-            text="开启此功能后，开机自启动只会自动登录校园网而不会显示此窗口",
-            text_color="gray", font=ctk.CTkFont(size=11), anchor="w", justify="left")
-        self.lbl_silent_hint.grid(row=6, column=0, columnspan=2, sticky="w", padx=15, pady=(2, 15))
-
+        form = ctk.CTkFrame(
+            wrap, fg_color=_PALETTE["surface_2"], corner_radius=2,
+            border_width=1, border_color=_PALETTE["line_soft"])
+        form.pack(fill="x")
         form.grid_columnconfigure(1, weight=1)
 
-        # 保存按钮
-        btn_frame = ctk.CTkFrame(tab, fg_color="transparent")
-        btn_frame.pack(pady=(5, 12))
-        ctk.CTkButton(btn_frame, text="保存配置", width=160,
-                      command=self._on_save).grid(row=0, column=0, padx=10)
+        label_style = ctk.CTkFont(size=11)
+        field_style = dict(
+            height=36, corner_radius=2, border_width=1,
+            fg_color=_PALETTE["field"], border_color=_PALETTE["field_border"],
+            text_color=_PALETTE["text"], placeholder_text_color=_PALETTE["faint"],
+            font=ctk.CTkFont(size=12))
 
-        # 提示
-        ctk.CTkLabel(tab, text="提示: 密码仅保存在本地 config.json 中",
-                     text_color="gray", font=ctk.CTkFont(size=11)).pack(pady=(0, 8))
+        ctk.CTkLabel(form, text="账号", anchor="w", font=label_style,
+                     text_color=_PALETTE["muted"]).grid(
+            row=0, column=0, sticky="w", padx=(14, 8), pady=(8, 4))
+        self.entry_user = ctk.CTkEntry(
+            form, placeholder_text="请输入校园网账号", **field_style)
+        self.entry_user.grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=(8, 4))
+        self.entry_user.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
 
-    # ==================== 配置逻辑 ====================
+        ctk.CTkLabel(form, text="密码", anchor="w", font=label_style,
+                     text_color=_PALETTE["muted"]).grid(
+            row=1, column=0, sticky="w", padx=(14, 8), pady=4)
+        pw_frame = ctk.CTkFrame(form, fg_color=_PALETTE["surface_2"])
+        pw_frame.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=4)
+        pw_frame.grid_columnconfigure(0, weight=1)
+        self.entry_pw = ctk.CTkEntry(
+            pw_frame, placeholder_text="请输入密码", show="●", **field_style)
+        self.entry_pw.grid(row=0, column=0, sticky="ew")
+        self.entry_pw.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
+        self.btn_toggle_pw = HudButton(
+            pw_frame, colors=self._raw, bg_key="surface_2",
+            text="显示", width=56, height=36, shape="mini", variant="ghost",
+            font_size=11,
+            command=self._toggle_password)
+        self.btn_toggle_pw.grid(row=0, column=1, padx=(6, 0))
+
+        ctk.CTkLabel(form, text="运营商", anchor="w", font=label_style,
+                     text_color=_PALETTE["muted"]).grid(
+            row=2, column=0, sticky="w", padx=(14, 8), pady=4)
+        self.combo_isp = ctk.CTkComboBox(
+            form, values=list(ISP_LABELS.values()),
+            height=36, corner_radius=2, border_width=1,
+            fg_color=_PALETTE["field"], border_color=_PALETTE["field_border"],
+            button_color=_PALETTE["field"], button_hover_color=_PALETTE["ghost_hover"],
+            dropdown_fg_color=_PALETTE["surface"],
+            dropdown_hover_color=_PALETTE["tab_hover"],
+            dropdown_text_color=_PALETTE["text"], text_color=_PALETTE["text"],
+            font=ctk.CTkFont(size=12), dropdown_font=ctk.CTkFont(size=11),
+            command=lambda _: self._schedule_auto_save())
+        self.combo_isp.grid(row=2, column=1, sticky="ew", padx=(0, 14), pady=4)
+
+        ctk.CTkLabel(form, text="服务器", anchor="w", font=label_style,
+                     text_color=_PALETTE["muted"]).grid(
+            row=3, column=0, sticky="w", padx=(14, 8), pady=4)
+        self.entry_server = ctk.CTkEntry(
+            form, placeholder_text="10.255.0.19", **field_style)
+        self.entry_server.grid(row=3, column=1, sticky="ew", padx=(0, 14), pady=4)
+        self.entry_server.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
+
+        switch_style = dict(
+            switch_width=34, switch_height=18, corner_radius=9,
+            fg_color=("#c9c1b2", "#333b46"),
+            progress_color=("#8f6b32", "#d8b67e"),
+            button_color=("#f8f4ec", "#f2eee6"),
+            button_hover_color=("#ffffff", "#ffffff"),
+            text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=11))
+
+        self.switch_auto = ctk.CTkSwitch(
+            form, text="开机自动启动本程序",
+            command=self._on_auto_start_changed, **switch_style)
+        self.switch_auto.grid(row=4, column=0, columnspan=2, sticky="w",
+                              padx=14, pady=(8, 2))
+
+        self.switch_silent = ctk.CTkSwitch(
+            form, text="开机自启动不显示此窗口",
+            command=self._on_silent_start_changed, **switch_style)
+        self.switch_silent.grid(row=5, column=0, columnspan=2, sticky="w",
+                                padx=14, pady=(0, 0))
+
+        self.lbl_silent_hint = ctk.CTkLabel(
+            form,
+            text="开启后，开机自启动只自动登录校园网，不显示此窗口",
+            text_color=_PALETTE["faint"], font=ctk.CTkFont(size=10),
+            anchor="w", justify="left", wraplength=480)
+        self.lbl_silent_hint.grid(row=6, column=0, columnspan=2, sticky="w",
+                                  padx=14, pady=(2, 2))
+
+        self.switch_monitor = ctk.CTkSwitch(
+            form, text="后台持续监测（断线自动登录）",
+            command=self._on_monitor_changed, **switch_style)
+        self.switch_monitor.grid(row=7, column=0, columnspan=2, sticky="w",
+                                 padx=14, pady=(6, 2))
+
+        self.lbl_monitor_hint = ctk.CTkLabel(
+            form,
+            text="每 30 秒检测一次；断线自动登录，幽灵会话自动重连；手动注销后暂停自动重连",
+            text_color=_PALETTE["faint"], font=ctk.CTkFont(size=10),
+            anchor="w", justify="left", wraplength=480)
+        self.lbl_monitor_hint.grid(row=8, column=0, columnspan=2, sticky="w",
+                                   padx=14, pady=(2, 2))
+
+        time_combo_style = dict(
+            height=30, width=84, corner_radius=2, border_width=1,
+            fg_color=_PALETTE["field"], border_color=_PALETTE["field_border"],
+            button_color=_PALETTE["field"], button_hover_color=_PALETTE["ghost_hover"],
+            dropdown_fg_color=_PALETTE["surface"],
+            dropdown_hover_color=_PALETTE["tab_hover"],
+            dropdown_text_color=_PALETTE["text"], text_color=_PALETTE["text"],
+            font=ctk.CTkFont(size=11), dropdown_font=ctk.CTkFont(size=10))
+
+        schedule_frame = ctk.CTkFrame(form, fg_color=_PALETTE["surface_2"])
+        schedule_frame.grid(row=9, column=0, columnspan=2, sticky="w",
+                            padx=14, pady=(2, 0))
+        self.switch_schedule = ctk.CTkSwitch(
+            schedule_frame, text="仅指定时段监测",
+            command=self._on_schedule_changed, **switch_style)
+        self.switch_schedule.pack(side="left")
+        ctk.CTkLabel(
+            schedule_frame, text="从", font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"]).pack(side="left", padx=(12, 4))
+        self.combo_start = ctk.CTkComboBox(
+            schedule_frame, values=_TIME_OPTIONS,
+            command=lambda _: self._on_schedule_changed(),
+            **time_combo_style)
+        self.combo_start.pack(side="left")
+        ctk.CTkLabel(
+            schedule_frame, text="到", font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"]).pack(side="left", padx=(8, 4))
+        self.combo_end = ctk.CTkComboBox(
+            schedule_frame, values=_TIME_OPTIONS,
+            command=lambda _: self._on_schedule_changed(),
+            **time_combo_style)
+        self.combo_end.pack(side="left")
+
+        self.switch_guard = ctk.CTkSwitch(
+            form, text="外部注销保护（最近有键鼠操作时暂停自动重连）",
+            command=self._on_guard_changed, **switch_style)
+        self.switch_guard.grid(row=10, column=0, columnspan=2, sticky="w",
+                               padx=14, pady=(4, 4))
+
+        footer = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
+        footer.pack(fill="x", pady=(4, 0))
+        ctk.CTkLabel(
+            footer, text="▣  密码仅保存在本地 config.json 中",
+            font=ctk.CTkFont(size=10), text_color=_PALETTE["faint"]).pack(side="left")
+        ctk.CTkLabel(
+            footer, text="NO CLOUD SYNC", anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=8),
+            text_color=_PALETTE["faint"]).pack(side="right")
+
+    # ==================== 主题 / 标签切换 ====================
 
     def _on_tab_changed(self, value):
-        """标签页切换"""
-        self.tabview.set(value)
+        """标签页切换（保留旧入口，供内部/测试兼容）"""
+        self._select_tab(value)
+
+    def _select_tab(self, value):
+        if value not in ("登录", "配置"):
+            return
+        self._active_tab = value
+        if value == "登录":
+            self.tab_config.pack_forget()
+            self.tab_login.pack(fill="both", expand=True)
+        else:
+            self.tab_login.pack_forget()
+            self.tab_config.pack(fill="both", expand=True)
+        self._update_tab_styles()
+
+    def _update_tab_styles(self):
+        for name, button in self.tab_buttons.items():
+            button.set_selected(name == self._active_tab)
+
+    def _toggle_theme(self):
+        self._apply_theme("dark" if self._theme == "light" else "light")
+
+    def _apply_theme(self, theme, persist=True):
+        if theme not in ("light", "dark"):
+            return
+        self._theme = theme
+        ctk.set_appearance_mode(theme)
+        if hasattr(self, "btn_theme"):
+            self.btn_theme.configure(
+                text=("☾ 深色" if theme == "light" else "☀ 暖白"))
+        self._draw_hud_band()
+        self._refresh_hud_widgets()
+        if hasattr(self, "tab_buttons"):
+            self._update_tab_styles()
+        if persist:
+            try:
+                config = load_config()
+                config["ui_theme"] = theme
+                save_config(config)
+            except Exception:
+                pass
+
+    def _refresh_hud_widgets(self):
+        def walk(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, (HudActivityBar, HudButton, HudPulse)):
+                    try:
+                        child.refresh_theme()
+                    except Exception:
+                        pass
+                walk(child)
+
+        try:
+            walk(self)
+        except Exception:
+            pass
+
+    def _draw_hud_band(self):
+        canvas = getattr(self, "_hud_band", None)
+        if canvas is None:
+            return
+        width = canvas.winfo_width()
+        if width < 80:
+            width = 500
+        height = 70
+
+        canvas.delete("all")
+        canvas.configure(bg=self._raw("bg"))
+        ink = self._raw("text")
+        muted = self._raw("muted")
+        faint = self._raw("faint")
+        amber = self._raw("metal")
+        metal_line = self._raw("metal_line")
+        teal = self._raw("accent_2")
+        line = self._raw("line")
+        surface = self._raw("surface")
+        grid = self._raw("hud_grid")
+
+        canvas.create_rectangle(0, 0, width, height, fill=self._raw("banner"), outline="")
+        for x in range(0, width + 1, 44):
+            canvas.create_line(x, 0, x, height, fill=grid)
+        for y in (18, 52):
+            canvas.create_line(0, y, width, y, fill=grid)
+
+        # left angled plate + brand emblem
+        canvas.create_polygon(0, 0, 304, 0, 274, height, 0, height,
+                              fill=surface, outline="")
+        canvas.create_line(304, 0, 274, height, fill=amber, width=1)
+        canvas.create_polygon(26, 12, 48, 34, 26, 56, 4, 34,
+                              outline=amber, fill=surface, width=1)
+        canvas.create_polygon(26, 20, 40, 34, 26, 48, 12, 34,
+                              outline=metal_line, fill="")
+        canvas.create_text(26, 34, text="A", fill=ink,
+                           font=("Bahnschrift", 16, "bold"))
+        canvas.create_rectangle(41, 9, 47, 15, fill=teal, outline="", tags="hudblink")
+
+        # brand text
+        canvas.create_text(62, 7, text="AUST", anchor="nw", fill=ink,
+                           font=("Bahnschrift", 20, "bold"))
+        canvas.create_text(63, 42, text="校园网认证终端  //  NETWORK ACCESS",
+                           anchor="w", fill=muted,
+                           font=("Microsoft YaHei UI", 9))
+
+        # right side readouts
+        canvas.create_text(width - 14, 17, text="SECURE AUTH TERMINAL", anchor="e",
+                           fill=amber, font=("Consolas", 8, "bold"))
+        canvas.create_text(width - 14, 33, text="HUD-SYS // CAMPUS LINK", anchor="e",
+                           fill=faint, font=("Consolas", 8))
+        canvas.create_text(width - 14, 49, text="LOCAL ONLY", anchor="e",
+                           fill=faint, font=("Consolas", 7))
+
+        # caution stripes top-right
+        stripe_x = width - 150
+        for i in range(9):
+            x = stripe_x + i * 17
+            canvas.create_polygon(x, 0, x + 8, 0, x + 15, 6, x + 7, 6,
+                                  fill=amber if i % 2 == 0 else line, outline="")
+
+        # corner brackets + bottom rail
+        canvas.create_line(6, 6, 20, 6, fill=metal_line)
+        canvas.create_line(6, 6, 6, 20, fill=metal_line)
+        canvas.create_line(width - 6, 6, width - 20, 6, fill=metal_line)
+        canvas.create_line(width - 6, 6, width - 6, 20, fill=metal_line)
+        canvas.create_line(width - 6, height - 6, width - 20, height - 6, fill=metal_line)
+        canvas.create_line(width - 6, height - 6, width - 6, height - 20, fill=metal_line)
+        canvas.create_line(0, height - 1, width, height - 1, fill=line)
+        canvas.create_rectangle(0, height - 3, 44, height - 1, fill=amber, outline="")
+        canvas.create_rectangle(width - 24, height - 3, width, height - 1, fill=teal, outline="")
+        canvas.create_rectangle(-18, 6, -9, 64, fill=teal, outline="",
+                                stipple="gray25", tags="hudscan")
+
+    # ==================== 配置逻辑 ====================
 
     def _schedule_auto_save(self):
         """输入变化后延迟 800ms 自动保存，避免频繁写盘"""
@@ -334,13 +1063,21 @@ class MainWindow(ctk.CTk):
     def _collect_config(self) -> dict:
         """从 UI 控件读取当前配置，返回 dict"""
         label_to_key = {v: k for k, v in ISP_LABELS.items()}
-        return {
+        config = load_config()
+        config.update({
             "username": self.entry_user.get().strip(),
             "password": self.entry_pw.get(),
             "isp": label_to_key.get(self.combo_isp.get(), "student_telecom"),
             "server": self.entry_server.get().strip(),
             "auto_start": bool(self.switch_auto.get()),
-        }
+            "auto_start_silent": bool(self.switch_silent.get()),
+            "background_monitor": bool(self.switch_monitor.get()),
+            "monitor_schedule_enabled": bool(self.switch_schedule.get()),
+            "monitor_start_time": self.combo_start.get(),
+            "monitor_end_time": self.combo_end.get(),
+            "monitor_manual_logout_guard": bool(self.switch_guard.get()),
+        })
+        return config
 
     def _load_config(self):
         cfg = load_config()
@@ -363,12 +1100,42 @@ class MainWindow(ctk.CTk):
         else:
             self.switch_silent.deselect()
 
+        # 后台持续监测由 config.json 保存；运行状态在 _on_monitor_changed 中立即生效
+        self._background_monitor = bool(cfg.get("background_monitor", False))
+        if self._background_monitor:
+            self.switch_monitor.select()
+        else:
+            self.switch_monitor.deselect()
+
+        self._monitor_schedule_enabled = bool(cfg.get("monitor_schedule_enabled", False))
+        self._monitor_start_time = cfg.get("monitor_start_time", "08:00")
+        self._monitor_end_time = cfg.get("monitor_end_time", "22:00")
+        self._monitor_manual_logout_guard = bool(
+            cfg.get("monitor_manual_logout_guard", True))
+        if self._monitor_schedule_enabled:
+            self.switch_schedule.select()
+        else:
+            self.switch_schedule.deselect()
+        if self._monitor_start_time not in _TIME_OPTIONS:
+            self._monitor_start_time = "08:00"
+        self.combo_start.set(self._monitor_start_time)
+        if self._monitor_end_time not in _TIME_OPTIONS:
+            self._monitor_end_time = "22:00"
+        self.combo_end.set(self._monitor_end_time)
+        if self._monitor_manual_logout_guard:
+            self.switch_guard.select()
+        else:
+            self.switch_guard.deselect()
+        self._monitor_window_was_open = self._monitor_window_is_open()
+        self._update_monitor_indicator()
+
         if cfg.get("username"):
             self._log(f"已加载配置: {cfg['username']} / {cfg.get('isp','telecom')}")
 
     def _toggle_password(self):
         current = self.entry_pw.cget("show")
         self.entry_pw.configure(show="" if current else "●")
+        self.btn_toggle_pw.configure(text=("隐藏" if current else "显示"))
 
     def _on_save(self):
         """手动保存 — 弹窗确认"""
@@ -379,6 +1146,7 @@ class MainWindow(ctk.CTk):
         if save_config(config):
             messagebox.showinfo("成功", "配置已保存！")
             self._log("配置已更新")
+            self._resume_monitor_after_config_save()
         else:
             messagebox.showerror("错误", "保存失败，请检查文件权限")
 
@@ -392,8 +1160,14 @@ class MainWindow(ctk.CTk):
             if enabled and silent:
                 status += "（静默模式）"
             self._log(f"开机自启{status}")
+            self._schedule_auto_save()
         else:
             self._log("开机自启设置失败")
+            # 回滚界面开关到注册表中的真实状态，避免界面与实际不一致
+            if is_auto_start_enabled():
+                self.switch_auto.select()
+            else:
+                self.switch_auto.deselect()
             messagebox.showerror("错误", "设置开机自启失败，请检查权限")
 
     def _on_silent_start_changed(self):
@@ -408,6 +1182,526 @@ class MainWindow(ctk.CTk):
                 self._log(f"开机自启{status}")
             else:
                 self._log("静默自启设置失败")
+                if is_auto_start_silent():
+                    self.switch_silent.select()
+                else:
+                    self.switch_silent.deselect()
+                messagebox.showerror("错误", "设置静默自启失败，请检查权限")
+        self._schedule_auto_save()
+
+    # ==================== 后台持续监测 ====================
+
+    def _monitor_is_active(self):
+        """是否允许自动检测/自动登录（未暂停、未挂起、未退出）。"""
+        return bool(
+            self._background_monitor and not self._monitor_paused
+            and not self._monitor_suspended and not self._quitting)
+
+    @staticmethod
+    def _hhmm_minutes(value):
+        try:
+            hour, minute = str(value).strip().split(":")
+            hour, minute = int(hour), int(minute)
+            if 0 <= hour < 24 and 0 <= minute < 60:
+                return hour * 60 + minute
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _monitor_window_is_open(self):
+        """是否处于用户设定的监测时段内；未启用时段时视为全天。"""
+        if not self._monitor_schedule_enabled:
+            return True
+        start = self._hhmm_minutes(self._monitor_start_time)
+        end = self._hhmm_minutes(self._monitor_end_time)
+        if start is None or end is None or start == end:
+            return True
+        now = datetime.datetime.now()
+        current = now.hour * 60 + now.minute
+        if start < end:
+            return start <= current < end
+        return current >= start or current < end
+
+    def _monitor_window_text(self):
+        if not self._monitor_schedule_enabled:
+            return "全天"
+        return f"{self._monitor_start_time}–{self._monitor_end_time}"
+
+    def _monitor_next_wake_ms(self):
+        """时段外：下一次检查时间。最长 60 秒，避免时钟调整导致长时间不醒。"""
+        if not self._monitor_schedule_enabled:
+            return _MONITOR_INTERVAL_MS
+        start = self._hhmm_minutes(self._monitor_start_time)
+        end = self._hhmm_minutes(self._monitor_end_time)
+        if start is None or end is None or start == end:
+            return _MONITOR_INTERVAL_MS
+        now = datetime.datetime.now()
+        target = now.replace(hour=start // 60, minute=start % 60,
+                             second=0, microsecond=0)
+        if target <= now:
+            target += datetime.timedelta(days=1)
+        wait_ms = (target - now).total_seconds() * 1000
+        return max(1000, min(int(wait_ms) + 300, _MONITOR_WINDOW_WAKE_MAX_MS))
+
+    def _sync_monitor_window_state(self):
+        """检测并记录进入/离开监测时段的转换，返回当前是否在时段内。"""
+        now_open = self._monitor_window_is_open()
+        previous = self._monitor_window_was_open
+        self._monitor_window_was_open = now_open
+        if previous is not None and previous != now_open and self._monitor_is_active():
+            if now_open:
+                self._monitor_failures = 0
+                self._monitor_ghost_streak = 0
+                self._log(f"后台监测：已进入监测时段（{self._monitor_window_text()}）")
+            else:
+                self._log(
+                    f"后台监测：已离开监测时段（{self._monitor_window_text()}），"
+                    "暂停自动检测，程序保持后台运行")
+        self._update_monitor_indicator()
+        return now_open
+
+    def _should_guard_external_logout(self):
+        """最近有键鼠操作且之前在线：可能是用户从网页/门户手动注销。"""
+        if not self._monitor_manual_logout_guard or not self._monitor_seen_online:
+            return False
+        idle = _user_idle_seconds()
+        return idle is not None and idle <= _MONITOR_MANUAL_GUARD_SECONDS
+
+    def _monitor_delay_ms(self):
+        if self._monitor_failures <= 0:
+            return _MONITOR_INTERVAL_MS
+        exponent = min(self._monitor_failures - 1, 4)
+        return min(_MONITOR_RETRY_MAX_MS, _MONITOR_INTERVAL_MS * (2 ** exponent))
+
+    def _update_monitor_indicator(self):
+        """更新活动条空闲文案与配置页提示，不主动发起检测。"""
+        idle_text = "STANDBY"
+        if self._background_monitor:
+            if self._monitor_paused or self._monitor_suspended:
+                idle_text = "PAUSED"
+            elif not self._monitor_window_is_open():
+                idle_text = "OFF HOURS"
+            else:
+                idle_text = "MONITOR ON"
+        if self._activity_bar is not None:
+            try:
+                self._activity_bar.set_idle_text(idle_text)
+            except Exception:
+                pass
+        if hasattr(self, "lbl_monitor_hint"):
+            if self._monitor_paused:
+                reason = self._monitor_pause_reason or "手动注销"
+                hint = f"{reason}，已暂停自动重连；点击「一键登录」或重新开启监测可恢复"
+            elif self._monitor_suspended:
+                reason = self._monitor_suspend_reason or "需要手动处理"
+                hint = f"自动重连已暂停：{reason}；点击「一键登录」、保存配置或重新开启监测可恢复"
+            elif self._monitor_schedule_enabled:
+                window = self._monitor_window_text()
+                if self._monitor_window_is_open():
+                    hint = (f"监测时段 {window}；断线自动登录，幽灵会话自动重连；"
+                            "手动注销后暂停自动重连")
+                else:
+                    hint = (f"当前不在监测时段（{window}），程序仍在后台运行，"
+                            "不自动检测；到点自动恢复")
+            else:
+                hint = "每 30 秒检测一次；断线自动登录，幽灵会话自动重连；手动注销后暂停自动重连"
+            try:
+                self.lbl_monitor_hint.configure(text=hint)
+            except Exception:
+                pass
+        if hasattr(self, "lbl_silent_hint"):
+            if self._background_monitor:
+                hint = "后台监测开启时，本项会让开机自启最小化到任务栏并持续监测，不会自动退出"
+            else:
+                hint = "开启后，开机自启动只自动登录校园网，不显示此窗口"
+            try:
+                self.lbl_silent_hint.configure(text=hint)
+            except Exception:
+                pass
+
+    def _cancel_monitor_timer(self):
+        timer = self._monitor_timer_id
+        if timer:
+            self._monitor_timer_id = None
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+
+    def _schedule_monitor(self, delay_ms=None):
+        self._cancel_monitor_timer()
+        if self._quitting or not self._monitor_is_active():
+            return
+        if not self._monitor_window_is_open():
+            delay_ms = self._monitor_next_wake_ms()
+        elif delay_ms is None:
+            delay_ms = self._monitor_delay_ms()
+        self._monitor_timer_id = self.after(
+            max(100, int(delay_ms)), self._on_monitor_tick)
+
+    def _resume_monitor(self, log_message=None, immediate=False):
+        """清除暂停/挂起状态，恢复后台自动重连。"""
+        was_paused = self._monitor_paused or self._monitor_suspended
+        self._monitor_paused = False
+        self._monitor_suspended = False
+        self._monitor_suspend_reason = ""
+        self._monitor_pause_reason = "手动注销"
+        self._monitor_failures = 0
+        self._monitor_ghost_streak = 0
+        self._update_monitor_indicator()
+        if not self._background_monitor:
+            return
+        if log_message and was_paused:
+            self._log(log_message)
+        self._schedule_monitor(_MONITOR_FAST_MS if immediate else None)
+
+    def _resume_monitor_after_config_save(self):
+        if self._background_monitor and self._monitor_suspended:
+            self._resume_monitor("后台监测：配置已更新，自动重连已恢复", immediate=True)
+
+    def _pause_monitor_for_manual_logout(self, log_message=None, reason="手动注销"):
+        """暂停自动重连：本程序注销，或检测到最近有键鼠操作（可能外部手动注销）。"""
+        if not self._background_monitor or self._quitting:
+            return
+        was_paused = self._monitor_paused
+        self._cancel_monitor_timer()
+        self._monitor_paused = True
+        self._monitor_suspended = False
+        self._monitor_suspend_reason = ""
+        self._monitor_pause_reason = reason
+        self._monitor_seen_online = False
+        self._monitor_failures = 0
+        self._monitor_ghost_streak = 0
+        self._update_monitor_indicator()
+        if not was_paused:
+            self._log(log_message or (
+                "后台监测：检测到手动注销，已暂停自动重连；"
+                "点击「一键登录」或重新开启监测可恢复"))
+
+    def _suspend_monitor(self, reason: str):
+        """账号异常或幽灵会话持续无法恢复时，停止自动重连并提示用户。"""
+        self._cancel_monitor_timer()
+        self._monitor_suspended = True
+        self._monitor_suspend_reason = reason
+        self._monitor_seen_online = False
+        self._update_monitor_indicator()
+        self._log(f"后台监测：自动重连已暂停（{reason}）；点击「一键登录」或重新开启监测可恢复")
+
+    def _on_monitor_changed(self):
+        enabled = bool(self.switch_monitor.get())
+        self._background_monitor = enabled
+        self._monitor_epoch += 1
+        if enabled:
+            self._auto_retry_count = 0
+            self._cancel_auto_retry()
+            self._monitor_paused = False
+            self._monitor_suspended = False
+            self._monitor_suspend_reason = ""
+            self._monitor_pause_reason = "手动注销"
+            self._monitor_failures = 0
+            self._monitor_ghost_streak = 0
+            self._monitor_seen_online = bool(self._is_logged_in)
+            self._monitor_window_was_open = self._monitor_window_is_open()
+            self._update_monitor_indicator()
+            window_note = ""
+            if self._monitor_schedule_enabled:
+                window_note = f"；监测时段 {self._monitor_window_text()}"
+                if not self._monitor_window_is_open():
+                    window_note += "，当前不在时段内，程序将在后台等待"
+            self._log("后台持续监测已开启（每 30 秒检测一次"
+                      f"{window_note}；手动注销后暂停自动重连）")
+            self._schedule_monitor(
+                _MONITOR_INTERVAL_MS if self._diag_mode else _MONITOR_FAST_MS)
+        else:
+            self._cancel_monitor_timer()
+            self._monitor_paused = False
+            self._monitor_suspended = False
+            self._monitor_suspend_reason = ""
+            self._monitor_pause_reason = "手动注销"
+            self._update_monitor_indicator()
+            self._log("后台持续监测已关闭")
+        self._do_auto_save()
+
+    def _on_schedule_changed(self):
+        self._monitor_schedule_enabled = bool(self.switch_schedule.get())
+        self._monitor_start_time = self.combo_start.get()
+        self._monitor_end_time = self.combo_end.get()
+        self._cancel_monitor_timer()
+        self._sync_monitor_window_state()
+        if self._monitor_is_active():
+            self._schedule_monitor(_MONITOR_FAST_MS)
+        self._do_auto_save()
+
+    def _on_guard_changed(self):
+        self._monitor_manual_logout_guard = bool(self.switch_guard.get())
+        self._update_monitor_indicator()
+        self._do_auto_save()
+
+    def _on_monitor_tick(self):
+        self._monitor_timer_id = None
+        if self._quitting or not self._monitor_is_active():
+            return
+        if not self._sync_monitor_window_state():
+            self._schedule_monitor()
+            return
+        if self._diag_mode:
+            self._schedule_monitor(_MONITOR_INTERVAL_MS)
+            return
+        if (self._busy or self._network_probe_active or self._monitor_checking
+                or self._pending_login or self._auto_retry_timer_id):
+            self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            return
+        self._monitor_start_check()
+
+    def _monitor_start_check(self):
+        if self._quitting or not self._monitor_is_active():
+            return
+        if not self._sync_monitor_window_state():
+            self._schedule_monitor()
+            return
+        if self._busy or self._network_probe_active or self._monitor_checking:
+            self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            return
+        self._monitor_checking = True
+        epoch = self._monitor_epoch
+        cfg = load_config()
+
+        def _run():
+            try:
+                online, logs = self._probe_network()
+                ghost = False
+                if not online and cfg.get("isp") != "student_free":
+                    status = check_portal_online(cfg.get("server", ""))
+                    logs = list(logs)
+                    if status.get("online") is True:
+                        ghost = True
+                        logs.append("  门户 chkstatus → 已在线（外网仍不可用）")
+                    elif status.get("online") is False:
+                        logs.append(f"  门户 chkstatus → 未在线（result={status.get('result')}）")
+                    else:
+                        logs.append(f"  门户 chkstatus → 无法确认：{status.get('error', '')}")
+            except Exception as e:
+                online, ghost, logs = False, False, [f"后台检测出错: {str(e)[:100]}"]
+            self.after(0, lambda: self._handle_monitor_check(
+                online, ghost, list(logs), epoch, cfg))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _handle_monitor_check(self, online, ghost, logs, epoch, cfg):
+        self._monitor_checking = False
+        if self._quitting or not self._monitor_is_active():
+            return
+        if epoch != self._monitor_epoch or self._busy or self._pending_login:
+            self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            return
+        window_open = self._sync_monitor_window_state()
+        if online:
+            changed = (not self._is_logged_in) or self._connection_state != "online"
+            self._is_logged_in = True
+            self._connection_state = "online"
+            self._monitor_seen_online = True
+            self._monitor_failures = 0
+            self._monitor_ghost_streak = 0
+            self._set_status("已登录 ✓", "#2CC985")
+            if changed:
+                self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
+                self._log("后台监测：连接正常")
+            self._schedule_monitor()
+            return
+        if not window_open:
+            # 检测期间正好离开监测时段：只更新状态，不启动自动登录/重连。
+            self._is_logged_in = False
+            self._connection_state = "ghost" if ghost else "offline"
+            self._set_status("疑似幽灵会话" if ghost else "未登录",
+                             "#FFA500" if ghost else "gray")
+            self._schedule_monitor()
+            return
+        if ghost:
+            if self._monitor_ghost_streak >= _MONITOR_GHOST_LIMIT:
+                self._suspend_monitor("连续多次检测到幽灵会话")
+                return
+            self._monitor_ghost_streak += 1
+            self._is_logged_in = False
+            self._connection_state = "ghost"
+            self._set_status("疑似幽灵会话", "#FFA500")
+            self._log("后台监测：检测到幽灵会话（门户显示在线但外网不可用），正在自动强制重连...")
+            self._monitor_auto_recover(cfg, epoch)
+            return
+        self._is_logged_in = False
+        self._connection_state = "offline"
+        self._set_status("未登录", "gray")
+        if self._should_guard_external_logout():
+            self._set_status("已暂停自动重连", "#FFA500")
+            self._pause_monitor_for_manual_logout(
+                log_message=(
+                    "后台监测：检测到最近有键鼠操作，疑似手动断开，已暂停自动重连；"
+                    "如非手动断开，请点击「一键登录」或重新开启监测"),
+                reason="检测到最近有键鼠操作，可能为手动断开")
+            return
+        self._log("后台监测：检测到校园网断开，正在自动登录...")
+        self._monitor_auto_login(cfg, epoch)
+
+    def _monitor_auto_login(self, cfg, epoch):
+        if self._quitting or not self._monitor_is_active():
+            return
+        if not self._monitor_window_is_open():
+            self._schedule_monitor()
+            return
+        if epoch != self._monitor_epoch or self._busy or self._pending_login:
+            self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            return
+        if not cfg.get("username") or not cfg.get("password"):
+            self._suspend_monitor("未配置账号或密码")
+            return
+        self._monitor_epoch += 1
+        action_epoch = self._monitor_epoch
+        self._cancel_auto_retry()
+        self._current_op = "login"
+        self._set_buttons_enabled(False)
+        self._set_status("自动登录中...", "#FFA500")
+        self._log("后台监测：正在发送登录请求...")
+
+        def _run():
+            try:
+                result = self._do_login_with_verify(cfg)
+            except Exception as e:
+                result = {"success": False, "message": f"自动登录异常: {e}", "retryable": True}
+            self.after(0, lambda: self._handle_monitor_login_result(
+                result, cfg, action_epoch))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _handle_monitor_login_result(self, result, cfg, action_epoch):
+        self._set_buttons_enabled(True)
+        user_intervened = action_epoch != self._monitor_epoch
+        if result.get("ghost"):
+            self._is_logged_in = False
+            self._connection_state = "ghost"
+            self._set_status("疑似幽灵会话", "#FFA500")
+            self._log(result.get("message", "登录后外网仍不可用（疑似幽灵会话）"))
+            self._log("后台监测：准备自动强制重连...")
+            if user_intervened or not self._monitor_is_active():
+                return
+            if not self._monitor_window_is_open():
+                self._schedule_monitor()
+                return
+            if self._monitor_ghost_streak >= _MONITOR_GHOST_LIMIT:
+                self._suspend_monitor("连续多次检测到幽灵会话")
+                return
+            self._monitor_ghost_streak += 1
+            self._monitor_auto_recover(cfg, self._monitor_epoch)
+            return
+        if result.get("success"):
+            self._is_logged_in = True
+            self._connection_state = "online"
+            self._monitor_seen_online = True
+            self._monitor_failures = 0
+            self._monitor_ghost_streak = 0
+            self._set_status("已登录 ✓", "#2CC985")
+            self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
+            self._log("后台监测：自动登录成功，继续监测")
+            if not user_intervened and self._monitor_is_active():
+                self._schedule_monitor()
+            return
+        self._is_logged_in = False
+        self._connection_state = "offline"
+        self._set_status("登录失败 ✗", "#FF6B6B")
+        self._log(result.get("message", "自动登录失败"))
+        if user_intervened or not self._monitor_is_active():
+            return
+        if not self._monitor_window_is_open():
+            self._schedule_monitor()
+            return
+        if result.get("retryable", True) is False:
+            self._suspend_monitor("账号或配置异常")
+            return
+        self._monitor_failures += 1
+        delay = self._monitor_delay_ms()
+        self._log(f"后台监测：将在 {max(1, delay // 1000)} 秒后重试")
+        self._schedule_monitor(delay)
+
+    def _monitor_auto_recover(self, cfg, epoch):
+        if self._quitting or not self._monitor_is_active():
+            return
+        if not self._monitor_window_is_open():
+            self._schedule_monitor()
+            return
+        if epoch != self._monitor_epoch or self._busy or self._pending_login:
+            self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            return
+        self._monitor_epoch += 1
+        action_epoch = self._monitor_epoch
+        self._cancel_auto_retry()
+        self._current_op = "reconnect"
+        self._set_buttons_enabled(False)
+        self._set_status("自动重连中...", "#FFA500")
+        self._log("后台监测：正在自动强制重连（清除幽灵会话）...")
+
+        def _run():
+            try:
+                self._log_async("  → 正在注销旧会话...")
+                logout_result = send_logout_request(cfg["server"])
+                self._log_async(f"  → 注销结果: {logout_result.get('message', '')}")
+                if not logout_result.get("success"):
+                    self._log_async("  → 注销未确认，重试一次...")
+                    logout_result = send_logout_request(cfg["server"])
+                    self._log_async(f"  → 重试注销: {logout_result.get('message', '')}")
+                self._log_async("  → 正在重新登录...")
+                result = self._do_login_with_verify(cfg)
+                result["logout_message"] = logout_result.get("message", "")
+            except Exception as e:
+                result = {"success": False, "message": f"自动重连异常: {e}", "retryable": True}
+            self.after(0, lambda: self._handle_monitor_reconnect_result(
+                result, cfg, action_epoch))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _handle_monitor_reconnect_result(self, result, cfg, action_epoch):
+        self._set_buttons_enabled(True)
+        user_intervened = action_epoch != self._monitor_epoch
+        if result.get("ghost"):
+            self._is_logged_in = False
+            self._connection_state = "ghost"
+            self._set_status("重连后仍不通", "#FFA500")
+            self._log(result.get("message", "重连后外网仍不通"))
+            if user_intervened or not self._monitor_is_active():
+                return
+            if not self._monitor_window_is_open():
+                self._schedule_monitor()
+                return
+            self._monitor_failures += 1
+            delay = self._monitor_delay_ms()
+            self._log(f"后台监测：将在 {max(1, delay // 1000)} 秒后再次检测")
+            self._schedule_monitor(delay)
+            return
+        if result.get("success"):
+            self._is_logged_in = True
+            self._connection_state = "online"
+            self._monitor_seen_online = True
+            self._monitor_failures = 0
+            self._monitor_ghost_streak = 0
+            self._set_status("已登录 ✓", "#2CC985")
+            self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
+            self._log("后台监测：自动重连成功，继续监测")
+            if not user_intervened and self._monitor_is_active():
+                self._schedule_monitor()
+            return
+        self._is_logged_in = False
+        self._connection_state = "offline"
+        self._set_status("重连失败 ✗", "#FF6B6B")
+        self._log(result.get("message", "自动重连失败"))
+        if user_intervened or not self._monitor_is_active():
+            return
+        if not self._monitor_window_is_open():
+            self._schedule_monitor()
+            return
+        if result.get("retryable", True) is False:
+            self._suspend_monitor("账号或配置异常")
+            return
+        self._monitor_failures += 1
+        delay = self._monitor_delay_ms()
+        self._log(f"后台监测：将在 {max(1, delay // 1000)} 秒后再次检测")
+        self._schedule_monitor(delay)
 
     # ==================== 登录/注销逻辑 ====================
 
@@ -416,19 +1710,99 @@ class MainWindow(ctk.CTk):
         self.log_text.insert("end", f"[{now}] {msg}\n")
         self.log_text.see("end")
 
+    def _log_async(self, msg: str):
+        """从后台线程安全地写日志"""
+        self.after(0, lambda: self._log(msg))
+
     def _set_status(self, text: str, color: str = "gray"):
-        self.lbl_status.configure(text=text, text_color=color)
+        mapped = _STATUS_COLORS.get(color, color)
+        self.lbl_status.configure(text=text, text_color=mapped)
+        self.lbl_status_dot.set_color(mapped)
 
     def _set_buttons_enabled(self, enabled: bool):
+        self._busy = not enabled
+        if enabled:
+            self._current_op = None
         state = "normal" if enabled else "disabled"
-        self.btn_login.configure(state=state)
+        # Keep login clickable while another operation is running, so a
+        # follow-up login click can be queued instead of silently swallowed.
+        self.btn_login.configure(state="normal")
         self.btn_logout.configure(state=state)
+        self.btn_reconnect.configure(state=state)
+        self.btn_refresh.configure(state=state)
+        if enabled and self._pending_login:
+            if self._pending_timer_id:
+                try:
+                    self.after_cancel(self._pending_timer_id)
+                except Exception:
+                    pass
+            self._pending_timer_id = self.after(160, self._run_pending_login)
+
+    def _run_pending_login(self):
+        self._pending_timer_id = None
+        if not self._pending_login:
+            return
+        if self._busy:
+            self._pending_timer_id = self.after(160, self._run_pending_login)
+            return
+        self._pending_login = False
+        self._on_login()
 
     # ---- 登录 ----
 
+    def _cancel_auto_retry(self):
+        if self._auto_retry_timer_id:
+            try:
+                self.after_cancel(self._auto_retry_timer_id)
+            except Exception:
+                pass
+            self._auto_retry_timer_id = None
+
     def _on_login(self):
+        self._manual_action_started = True
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
+        self._resume_monitor("后台监测：检测到手动登录，自动重连已恢复", immediate=True)
+        # Never send a duplicate login when the app already knows it is online,
+        # including while diagnostic mode is active.
+        if not self._busy and self._is_logged_in:
+            self._monitor_seen_online = True
+            self._log("当前已在线，无需重复登录；如需刷新状态请点击「刷新」")
+            self._set_status("已登录 ✓", "#2CC985")
+            return
         if self._diag_mode:
+            if self._busy:
+                self._log("已有操作进行中，请稍候再登录")
+                return
             self._diag_wrap_login()
+            return
+        # 用户手动登录：取消尚未执行的自动重试，避免重复请求
+        self._auto_retry_count = 0
+        self._cancel_auto_retry()
+        self._start_login(auto=False)
+
+    def _start_login(self, auto: bool = False):
+        if self._busy:
+            if (not auto and self._current_op in ("logout", "refresh")
+                    and not self._pending_login):
+                # The user clicked login while logout/refresh is still running.
+                # Queue it instead of dropping the click silently.
+                self._pending_login = True
+                self._set_status("已记录登录请求，等待当前操作完成...", "#FFA500")
+                self._log("已记录登录请求，当前操作完成后自动执行")
+            return
+
+        self._pending_login = False
+        if self._pending_timer_id:
+            try:
+                self.after_cancel(self._pending_timer_id)
+            except Exception:
+                pass
+            self._pending_timer_id = None
+
+        if self._is_logged_in:
+            self._log("当前已在线，无需重复登录；如需刷新状态请点击「刷新」")
+            self._set_status("已登录 ✓", "#2CC985")
             return
 
         cfg = load_config()
@@ -437,40 +1811,149 @@ class MainWindow(ctk.CTk):
             self.tabview.set("配置")
             return
 
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
+        self._current_op = "login"
         self._set_buttons_enabled(False)
-        self._log("正在发送登录请求...")
+        if auto:
+            self._log("启动自动登录：正在发送登录请求...")
+        else:
+            self._log("正在发送登录请求...")
         self._set_status("登录中...", "#FFA500")
 
         def _do_login():
-            url = build_login_url(cfg["username"], cfg["password"], cfg["isp"], cfg["server"])
-            result = send_login_request(url, cfg["server"])
-            self.after(0, lambda: self._handle_login_result(result))
+            result = self._do_login_with_verify(cfg)
+            self.after(0, lambda: self._handle_login_result(result, auto))
 
         threading.Thread(target=_do_login, daemon=True).start()
 
-    def _handle_login_result(self, result: dict):
+    def _schedule_auto_retry(self):
+        if self._auto_retry_count >= _AUTO_RETRY_LIMIT:
+            self._log("自动登录重试次数已用完，请检查网络后手动登录")
+            return
+        self._auto_retry_count += 1
+        delay_seconds = max(1, _AUTO_RETRY_DELAY_MS // 1000)
+        self._log(f"将在 {delay_seconds} 秒后自动重试（{self._auto_retry_count}/{_AUTO_RETRY_LIMIT}）")
+        self._set_status("等待网络...", "#FFA500")
+        self._auto_retry_timer_id = self.after(_AUTO_RETRY_DELAY_MS, self._retry_auto_login)
+
+    def _retry_auto_login(self):
+        self._auto_retry_timer_id = None
+        if self._is_logged_in:
+            return
+        if self._busy:
+            self._log("检测到其他操作正在进行，取消本次自动重试")
+            return
+        self._log("正在重试自动登录...")
+        self._start_login(auto=True)
+
+    def _handle_login_result(self, result: dict, auto: bool = False):
         self._set_buttons_enabled(True)
+        self._cancel_auto_retry()
+        if result.get("ghost"):
+            # 服务器返回在线，但外网不通（幽灵会话）
+            self._is_logged_in = False
+            self._connection_state = "ghost"
+            self._set_status("疑似幽灵会话", "#FFA500")
+            self._log(result.get("message", "疑似幽灵会话"))
+            for line in result.get("probe_logs", []):
+                self._log(line)
+            if self._monitor_is_active() and self._monitor_window_is_open():
+                if self._monitor_ghost_streak >= _MONITOR_GHOST_LIMIT:
+                    self._suspend_monitor("连续多次检测到幽灵会话")
+                else:
+                    self._monitor_ghost_streak += 1
+                    self._log("后台监测：准备自动强制重连...")
+                    self._monitor_auto_recover(load_config(), self._monitor_epoch)
+            elif self._monitor_is_active():
+                self._log("后台监测：当前不在监测时段，不自动重连；如需恢复请手动点击「强制重连」")
+                self._schedule_monitor()
+            else:
+                self._log("建议点击「强制重连」")
+            return
         if result["success"]:
             self._is_logged_in = True
+            self._connection_state = "online"
+            self._monitor_seen_online = True
+            self._auto_retry_count = 0
+            self._monitor_failures = 0
+            self._monitor_ghost_streak = 0
             self._set_status("已登录 ✓", "#2CC985")
             self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
-        else:
-            self._is_logged_in = False
-            self._set_status("登录失败 ✗", "#FF6B6B")
-            # 账号密码错误时弹窗提示
-            msg = result.get("message", "")
-            if "密码" in msg or "账号" in msg or result.get("raw_result") == 0:
-                messagebox.showerror("登录失败", "账号或密码错误，请检查配置")
-        self._log(result["message"])
+            self._log(result.get("message", "登录成功"))
+            if self._monitor_is_active():
+                self._schedule_monitor()
+            return
+
+        self._is_logged_in = False
+        self._connection_state = "offline"
+        self._set_status("登录失败 ✗", "#FF6B6B")
+        # 账号密码错误时弹窗提示（自动登录启动时不弹窗打扰）
+        msg = result.get("message", "")
+        if not auto and ("密码" in msg or "账号" in msg or result.get("raw_result") == 0):
+            messagebox.showerror("登录失败", "账号或密码错误，请检查配置")
+        self._log(result.get("message", "登录失败"))
+
+        if auto:
+            if self._monitor_is_active() and self._monitor_window_is_open():
+                if result.get("retryable", True):
+                    self._monitor_failures += 1
+                    self._log(f"后台监测：将在 {max(1, self._monitor_delay_ms() // 1000)} 秒后重试")
+                    self._schedule_monitor()
+                else:
+                    self._suspend_monitor("账号或配置异常")
+            elif self._monitor_is_active():
+                self._schedule_monitor()
+            elif result.get("retryable", True):
+                self._schedule_auto_retry()
+            else:
+                self._log("登录失败且无法通过重试恢复，已停止自动重试")
+        elif self._monitor_is_active():
+            if result.get("retryable", True) is False:
+                self._suspend_monitor("账号或配置异常")
+            elif not self._monitor_window_is_open():
+                self._schedule_monitor()
+            else:
+                self._monitor_failures += 1
+                self._log(f"后台监测：将在 {max(1, self._monitor_delay_ms() // 1000)} 秒后重试")
+                self._schedule_monitor()
 
     # ---- 注销 ----
 
     def _on_logout(self):
+        self._manual_action_started = True
+        if self._busy:
+            self._log("已有操作进行中，请稍候再注销")
+            return
+
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
+        self._auto_retry_count = 0
+        self._cancel_auto_retry()
+        if self._pending_login:
+            self._pending_login = False
+            if self._pending_timer_id:
+                try:
+                    self.after_cancel(self._pending_timer_id)
+                except Exception:
+                    pass
+                self._pending_timer_id = None
+
+        if self._connection_state == "offline" and not self._is_logged_in:
+            if self._background_monitor:
+                self._set_status("已注销", "gray")
+                self._pause_monitor_for_manual_logout()
+            elif self.lbl_status.cget("text") != "已注销":
+                self._set_status("未登录", "gray")
+            self._log("当前已是未登录/注销状态，无需重复注销")
+            return
+
         if self._diag_mode:
             self._diag_wrap_logout()
             return
 
         cfg = load_config()
+        self._current_op = "logout"
         self._set_buttons_enabled(False)
         self._log("正在发送注销请求...")
         self._set_status("注销中...", "#FFA500")
@@ -485,106 +1968,193 @@ class MainWindow(ctk.CTk):
         self._set_buttons_enabled(True)
         if result["success"]:
             self._is_logged_in = False
+            self._connection_state = "offline"
             self._set_status("已注销", "gray")
         else:
             self._is_logged_in = True
+            self._connection_state = "unknown"
             self._set_status("注销失败", "#FF6B6B")
+            if self._monitor_is_active():
+                self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
         self._log(result["message"])
+        if result["success"]:
+            self._pause_monitor_for_manual_logout()
 
-    # ---- 刷新 ----
+    def _do_login_with_verify(self, cfg: dict) -> dict:
+        """发送登录请求，成功后验证真实联网（检测幽灵会话）。在后台线程调用。"""
+        url = build_login_url(cfg["username"], cfg["password"], cfg["isp"], cfg["server"])
+        result = send_login_request(url, cfg["server"])
+        if result.get("success"):
+            if cfg.get("isp") == "student_free":
+                # 校内免费资源通常只有内网，不能用外网探测判定登录是否成功。
+                self.after(0, lambda: self._log(
+                    "校内免费资源模式：登录请求成功，已跳过外网验证"))
+                result["probe_logs"] = ["校内免费资源模式：无需外网验证"]
+                return result
+            # Give the UI visible progress while the follow-up internet probe runs.
+            self.after(0, lambda: self._set_status("验证网络...", "#FFA500"))
+            self.after(0, lambda: self._log("登录请求已成功，正在验证外网..."))
+            ok, probe_logs = self._verify_real_internet()
+            result["probe_logs"] = probe_logs
+            if not ok:
+                result["ghost"] = True
+                result["message"] = "服务器返回已登录，但外网仍不通（疑似幽灵会话）"
+        return result
 
-    def _on_refresh(self):
-        if self._diag_mode:
-            self._diag_wrap_refresh()
+    def _verify_real_internet(self) -> tuple:
+        """登录后验证真实联网。返回 (是否可上网, 探测日志)。"""
+        return self._probe_network()
+
+    def _on_reconnect(self):
+        """强制重连：先注销旧会话，再重新登录（用于解决幽灵会话）"""
+        self._manual_action_started = True
+        if self._busy:
+            self._log("已有操作进行中，请稍候再重连")
+            return
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
+        self._resume_monitor("后台监测：检测到手动重连，自动重连已恢复", immediate=True)
+        if self._pending_login:
+            self._pending_login = False
+            if self._pending_timer_id:
+                try:
+                    self.after_cancel(self._pending_timer_id)
+                except Exception:
+                    pass
+                self._pending_timer_id = None
+        self._auto_retry_count = 0
+        self._cancel_auto_retry()
+        cfg = load_config()
+        if not cfg.get("username") or not cfg.get("password"):
+            messagebox.showwarning("提示", "请先在「配置」页填写账号和密码")
+            self.tabview.set("配置")
             return
 
-        self.btn_refresh.configure(state="disabled", text="检测中")
-        self._set_status("检测中...", "#FFA500")
-        self._log("正在检测外网...")
-        self.update_idletasks()
+        self._current_op = "reconnect"
+        self._set_buttons_enabled(False)
+        self._log("强制重连开始")
+        self._set_status("重连中...", "#FFA500")
 
-        try:
-            import urllib.request
-            import urllib.error
+        def _run():
+            self._log_async("  → 正在注销旧会话...")
+            logout_result = send_logout_request(cfg["server"])
+            self._log_async(f"  → 注销结果: {logout_result.get('message', '')}")
+            if not logout_result.get("success"):
+                # 旧会话可能残留；再试一次以尽量确保强制重连前已真正下线
+                self._log_async("  → 注销未确认，重试一次...")
+                logout_result = send_logout_request(cfg["server"])
+                self._log_async(f"  → 重试注销: {logout_result.get('message', '')}")
+            self._log_async("  → 正在重新登录...")
+            result = self._do_login_with_verify(cfg)
+            result["logout_message"] = logout_result.get("message", "")
+            self.after(0, lambda: self._handle_reconnect_result(result))
 
-            portal_keywords = [
-                "10.255.0.19", "Dr.COM", "请输入账号", "登录密码",
-                "教职工请选择", "学生请选择", "运营商出口登录",
-            ]
+        threading.Thread(target=_run, daemon=True).start()
 
-            test_urls = [
-                "http://www.baidu.com",
-                "http://www.qq.com",
-                "http://www.bilibili.com",
-            ]
-
-            logged_in = False
-            for url in test_urls:
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    resp = urllib.request.urlopen(req, timeout=4)
-                    content = resp.read(1000).decode("utf-8", errors="replace")
-                    resp.close()
-
-                    is_portal = any(kw in content for kw in portal_keywords)
-                    if is_portal:
-                        self._log(f"  {url} → 被劫持到门户页")
-                        continue
-
-                    self._log(f"  {url} → 可访问")
-                    logged_in = True
-                    break
-
-                except urllib.error.URLError:
-                    self._log(f"  {url} → 连接失败")
-                    continue
-                except Exception:
-                    continue
-
-            if logged_in:
-                self._is_logged_in = True
-                self._set_status("已登录 ✓", "#2CC985")
-                self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
-                self._log("→ 外网正常，校园网已连接")
-            else:
-                self._is_logged_in = False
-                self._set_status("未登录", "gray")
-                self._log("→ 外网不可访问或被劫持，未登录校园网")
-
-        except Exception as e:
+    def _handle_reconnect_result(self, result: dict):
+        self._set_buttons_enabled(True)
+        if result.get("ghost"):
             self._is_logged_in = False
-            self._set_status("检测失败", "#FF6B6B")
-            self._log(f"检测出错: {e}")
-
-        self.btn_refresh.configure(state="normal", text="刷新")
+            self._connection_state = "ghost"
+            self._set_status("重连后仍不通", "#FFA500")
+            self._log(result.get("message", "重连后外网仍不通"))
+            for line in result.get("probe_logs", []):
+                self._log(line)
+            if self._monitor_is_active() and self._monitor_window_is_open():
+                self._monitor_ghost_streak += 1
+                if self._monitor_ghost_streak >= _MONITOR_GHOST_LIMIT:
+                    self._suspend_monitor("连续多次检测到幽灵会话")
+                else:
+                    self._monitor_failures += 1
+                    delay = self._monitor_delay_ms()
+                    self._log(f"后台监测：将在 {max(1, delay // 1000)} 秒后再次检测")
+                    self._schedule_monitor(delay)
+            elif self._monitor_is_active():
+                self._schedule_monitor()
+        elif result["success"]:
+            self._is_logged_in = True
+            self._connection_state = "online"
+            self._monitor_seen_online = True
+            self._monitor_failures = 0
+            self._monitor_ghost_streak = 0
+            self._set_status("已重连 ✓", "#2CC985")
+            self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
+            self._log(result.get("message", "重连成功"))
+            if self._monitor_is_active():
+                self._schedule_monitor()
+        else:
+            self._is_logged_in = False
+            self._connection_state = "offline"
+            self._set_status("重连失败 ✗", "#FF6B6B")
+            self._log(result.get("message", "重连失败"))
+            if self._monitor_is_active():
+                if result.get("retryable", True) is False:
+                    self._suspend_monitor("账号或配置异常")
+                elif not self._monitor_window_is_open():
+                    self._schedule_monitor()
+                else:
+                    self._monitor_failures += 1
+                    delay = self._monitor_delay_ms()
+                    self._log(f"后台监测：将在 {max(1, delay // 1000)} 秒后再次检测")
+                    self._schedule_monitor(delay)
 
     # ==================== 诊断模式 ====================
 
     def _toggle_diag_mode(self):
         """切换诊断模式"""
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
         self._diag_mode = not self._diag_mode
         if self._diag_mode:
-            self.btn_diag.configure(fg_color="#FF6B6B", hover_color="#D94F4F", text="退出诊断")
+            self.btn_diag.set_variant("danger")
+            self.btn_diag.configure(text="退出诊断")
             self.lbl_diag.configure(text="● 诊断中")
             self._log("=" * 40)
             self._log("诊断模式已开启")
             self._log("点击刷新/登录/注销按钮查看原始响应")
             self._log("=" * 40)
         else:
-            self.btn_diag.configure(fg_color="gray", hover_color="#555", text="诊断")
+            self.btn_diag.set_variant("ghost")
+            self.btn_diag.configure(text="诊断")
             self.lbl_diag.configure(text="")
             self._log("诊断模式已关闭")
+            if self._monitor_is_active():
+                self._schedule_monitor(_MONITOR_FAST_MS)
 
     def _diag_show(self, title: str, url: str, raw: str):
         """在日志区显示诊断信息"""
         self._log(f"\n{'='*40}")
         self._log(f"[诊断] {title}")
-        self._log(f"URL: {url[:120]}")
+        self._log(f"URL: {mask_url(url)[:120]}")
         self._log(f"响应:\n{raw[:2000]}")
         self._log(f"{'='*40}\n")
 
+    def _run_diag_thread(self, runner):
+        """Run a diagnostic request while driving the shared activity indicator."""
+        self._diag_jobs += 1
+
+        def _wrapped():
+            try:
+                runner()
+            except Exception as exc:
+                self.after(0, lambda: self._log(f"[诊断] 请求失败: {exc}"))
+            finally:
+                self.after(0, self._finish_diag_job)
+
+        threading.Thread(target=_wrapped, daemon=True).start()
+
+    def _finish_diag_job(self):
+        self._diag_jobs = max(0, self._diag_jobs - 1)
+
+    def _apply_diag_refresh_state(self, is_portal: bool):
+        self._is_logged_in = not is_portal
+        self._connection_state = "offline" if is_portal else "online"
+        self._set_status("未登录" if is_portal else "已登录 ✓",
+                         "gray" if is_portal else "#2CC985")
+
     def _diag_wrap_refresh(self):
         """诊断模式下的刷新：检测外网，显示原始响应"""
+        self._set_status("检测中...", "#FFA500")
         self._log("[诊断] 刷新 → 检测外网访问...")
 
         def _run():
@@ -601,11 +2171,12 @@ class MainWindow(ctk.CTk):
 
                 info = f"URL: http://www.baidu.com\n\n响应内容 (前300字节):\n{content}\n\n判断: {verdict}"
                 self.after(0, lambda: self._diag_show("外网检测", "http://www.baidu.com", info))
+                self.after(0, lambda: self._apply_diag_refresh_state(is_portal))
             except Exception as e:
                 info = f"请求失败: {e}"
                 self.after(0, lambda: self._diag_show("外网检测", "http://www.baidu.com", info))
 
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_diag_thread(_run)
 
     def _diag_wrap_login(self):
         """诊断模式下的登录：发送登录请求，显示原始响应"""
@@ -615,20 +2186,24 @@ class MainWindow(ctk.CTk):
             self.tabview.set("配置")
             return
 
+        self._set_status("登录中...", "#FFA500")
         self._log("[诊断] 登录 → 发送登录请求...")
 
         def _run():
             url = build_login_url(cfg["username"], cfg["password"], cfg["isp"], cfg["server"])
             result = send_login_request(url, cfg["server"])
             raw = result.get("raw", "")
-            info = f"URL: {url}\n\n服务器响应:\n{raw[:2000]}"
-            self.after(0, lambda: self._diag_show("登录请求", url, info))
+            safe_url = mask_url(url)
+            info = f"URL: {safe_url}\n\n服务器响应:\n{raw[:2000]}"
+            self.after(0, lambda: self._diag_show("登录请求", safe_url, info))
+            self.after(0, lambda: self._apply_diag_state("login", result))
 
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_diag_thread(_run)
 
     def _diag_wrap_logout(self):
         """诊断模式下的注销：发送注销请求，显示原始响应"""
         cfg = load_config()
+        self._set_status("注销中...", "#FFA500")
         self._log("[诊断] 注销 → 发送注销请求...")
 
         def _run():
@@ -637,14 +2212,45 @@ class MainWindow(ctk.CTk):
             raw = result.get("raw", "")
             info = f"URL: {url}\n\n服务器响应:\n{raw[:2000]}"
             self.after(0, lambda: self._diag_show("注销请求", url, info))
+            self.after(0, lambda: self._apply_diag_state("logout", result))
 
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_diag_thread(_run)
+
+    def _apply_diag_state(self, action: str, result: dict):
+        """Diagnostic actions still keep the visible connection state honest."""
+        success = bool(result.get("success"))
+        if action == "login":
+            self._is_logged_in = success
+            self._connection_state = "online" if success else "offline"
+            if success:
+                self._monitor_seen_online = True
+                self._set_status("已登录 ✓", "#2CC985")
+                self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
+            else:
+                self._set_status("登录失败 ✗", "#FF6B6B")
+        else:
+            if success:
+                self._is_logged_in = False
+                self._connection_state = "offline"
+                self._set_status("已注销", "gray")
+            else:
+                self._is_logged_in = True
+                self._connection_state = "unknown"
+                self._set_status("注销失败", "#FF6B6B")
+        self._log(result.get("message", "诊断请求完成"))
 
     def _auto_login_on_startup(self):
-        """启动时尝试登录（有配置的话）"""
+        """启动时尝试登录（有配置且尚未在线时）"""
         cfg = load_config()
-        if cfg.get("username") and cfg.get("password"):
-            self._log("启动自动登录...")
-            self._on_login()
-        else:
+        if not cfg.get("username") or not cfg.get("password"):
             self._log("未配置账号，请在「配置」页填写")
+            return
+        if self._is_logged_in:
+            self._log("当前已在线，跳过启动自动登录")
+            return
+        if self._busy:
+            self._log("已有操作进行，跳过启动自动登录")
+            return
+        self._auto_retry_count = 0
+        self._log("启动自动登录...")
+        self._start_login(auto=True)
