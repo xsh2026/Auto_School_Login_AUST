@@ -243,12 +243,29 @@ class LoginProtocolTests(unittest.TestCase):
             login.fetch_portal_context = old_fetch
 
         self.assertTrue(result["online"])
+        self.assertTrue(result["campus"])
         self.assertEqual(result["uid"], "demo")
         self.assertEqual(fake.calls, 1)
         self.assertIn("/drcom/chkstatus", fake.urls[0])
         self.assertIn("program_index=P", fake.urls[0])
         self.assertIn("page_index=I", fake.urls[0])
         self.assertNotIn("DDDDD", fake.urls[0])
+
+    def test_check_portal_online_requires_campus_portal_context(self):
+        old_session = login._session
+        old_fetch = login.fetch_portal_context
+        fake = FakeSession('dr1002({"result":1,"uid":"demo"})')
+        login._session = fake
+        login.fetch_portal_context = lambda server, timeout=5: None
+        try:
+            result = login.check_portal_online("10.255.0.19")
+        finally:
+            login._session = old_session
+            login.fetch_portal_context = old_fetch
+
+        self.assertIsNone(result["online"])
+        self.assertFalse(result["campus"])
+        self.assertEqual(fake.calls, 0)
 
     def test_build_logout_url_uses_page_indices(self):
         context = {"program_index": "TESTPROG", "page_index": "TESTPAGE"}

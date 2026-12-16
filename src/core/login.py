@@ -245,9 +245,18 @@ def check_portal_online(server: str, timeout: int = 4) -> dict:
     True / False，接口无法确认时为 None。
     """
     try:
-        ctx = fetch_portal_context(server) or {}
+        ctx = fetch_portal_context(server)
     except Exception:
-        ctx = {}
+        ctx = None
+    if not ctx:
+        # 无法读取校园门户配置时，不再向 10.255.0.19 发送 chkstatus 请求；
+        # 这通常意味着当前不在校园网环境（或门户暂时不可达）。
+        return {
+            "online": None,
+            "campus": False,
+            "result": None,
+            "error": "未检测到校园网门户",
+        }
     params = [
         ("callback", "dr1002"),
         ("program_index", str(ctx.get("program_index", "") or "")),
@@ -261,16 +270,22 @@ def check_portal_online(server: str, timeout: int = 4) -> dict:
         resp = _session.get(url, timeout=timeout)
         data = _parse_jsonp(resp.text.strip())
         if not isinstance(data, dict):
-            return {"online": None, "result": None, "error": "无法解析 chkstatus 响应"}
+            return {
+                "online": None,
+                "campus": True,
+                "result": None,
+                "error": "无法解析 chkstatus 响应",
+            }
         result = data.get("result")
         return {
             "online": str(result) == "1",
+            "campus": True,
             "result": result,
             "uid": data.get("uid", ""),
             "raw": resp.text[:300],
         }
     except Exception as e:
-        return {"online": None, "result": None, "error": str(e)}
+        return {"online": None, "campus": True, "result": None, "error": str(e)}
 
 
 def build_login_url(username: str, password: str, isp: str, server: str, context: dict = None) -> str:

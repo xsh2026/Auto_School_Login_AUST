@@ -215,6 +215,7 @@ class MainWindow(ctk.CTk):
             initial_cfg.get("monitor_manual_logout_guard", True))
         self._monitor_window_was_open = None
         self._monitor_seen_online = False
+        self._monitor_non_campus_logged = False
         self._monitor_pause_reason = "手动注销"
         self._minimize_on_close = bool(initial_cfg.get("minimize_on_close", False))
         try:
@@ -711,6 +712,7 @@ class MainWindow(ctk.CTk):
             if self._monitor_is_active():
                 self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
             return
+        campus_hint = self._logs_indicate_campus_portal(logs)
         self._apply_network_state(logged_in, logs)
         if logged_in:
             self._log("启动检测：当前已在线，跳过自动登录")
@@ -718,6 +720,15 @@ class MainWindow(ctk.CTk):
                 self._monitor_failures = 0
                 self._monitor_ghost_streak = 0
                 self._schedule_monitor()
+            return
+        if not campus_hint:
+            # 没看到校园网门户特征：可能连的是家庭/其他网络且没有外网。
+            # 不自动向 10.255.0.19 发登录请求，只保持等待/监测。
+            if self._monitor_is_active():
+                self._log("启动检测：未检测到校园网门户，后台监测将等待校园网连接")
+                self._schedule_monitor()
+            else:
+                self._log("启动检测：未检测到校园网门户（可能未连接校园网），跳过自动登录")
             return
         if self._monitor_is_active():
             self._log("启动检测：当前未登录，后台监测将自动尝试登录")
@@ -764,7 +775,10 @@ class MainWindow(ctk.CTk):
 
             # 判断是否是校园网门户劫持页面
             if any(kw in content for kw in portal_keywords):
-                logs.append(f"  {url} → 被劫持到门户页")
+                strong = any(
+                    kw in content for kw in ("10.255.0.19", "Dr.COM"))
+                logs.append(
+                    f"  {url} → 被劫持到{'校园网' if strong else ''}门户页")
                 continue
 
             logs.append(f"  {url} → 可访问")
@@ -1575,6 +1589,18 @@ class MainWindow(ctk.CTk):
         idle = _user_idle_seconds()
         return idle is not None and idle <= _MONITOR_MANUAL_GUARD_SECONDS
 
+    def _logs_indicate_campus_portal(self, logs):
+        """从探测日志判断是否出现了 AUST 校园网门户的痕迹。"""
+        keywords = (
+            "被劫持到校园网门户页", "10.255.0.19", "Dr.COM",
+            "教职工请选择", "学生请选择", "运营商出口登录",
+            "chkstatus → 已在线", "chkstatus → 未在线",
+        )
+        for line in logs or []:
+            if any(keyword in line for keyword in keywords):
+                return True
+        return False
+
     def _interval_text(self):
         seconds = self._monitor_interval_seconds
         if seconds >= 60 and seconds % 60 == 0:
@@ -1780,6 +1806,7 @@ class MainWindow(ctk.CTk):
             self._monitor_failures = 0
             self._monitor_ghost_streak = 0
             self._monitor_seen_online = bool(self._is_logged_in)
+            self._monitor_non_campus_logged = False
             self._monitor_window_was_open = self._monitor_window_is_open()
             self._update_monitor_indicator()
             window_note = ""
@@ -1852,26 +1879,53 @@ class MainWindow(ctk.CTk):
 
         def _run():
             try:
-                online, logs = self._probe_network()
                 ghost = False
-                if not online and cfg.get("isp") != "student_free":
+                campus = True
+                if cfg.get("isp") == "student_free":
                     status = check_portal_online(cfg.get("server", ""))
-                    logs = list(logs)
-                    if status.get("online") is True:
-                        ghost = True
-                        logs.append("  门户 chkstatus → 已在线（外网仍不可用）")
+                    online = status.get("online") is True
+                    campus_value = status.get("campus")
+                    campus = (bool(campus_value) if campus_value is not None
+                              else status.get("online") is not None)
+                    logs = ["校内免费资源模式：查询校内认证状态（chkstatus）"]
+                    if online:
+                        logs.append("  chkstatus → 已在线")
                     elif status.get("online") is False:
-                        logs.append(f"  门户 chkstatus → 未在线（result={status.get('result')}）")
+                        logs.append(f"  chkstatus → 未在线（result={status.get('result')}）")
                     else:
-                        logs.append(f"  门户 chkstatus → 无法确认：{status.get('error', '')}")
+                        logs.append(f"  chkstatus → 无法确认：{status.get('error', '')}")
+                else:
+                    online, logs = self._probe_network()
+                    logs = list(logs)
+                    campus = bool(online)
+                    if not online:
+                        # 只有看到校园网门户劫持痕迹才继续探测 10.255.0.19；
+                        # 家庭/其他网络没外网时不应向校园网服务器发登录请求。
+                        campus = self._logs_indicate_campus_portal(logs)
+                        if campus:
+                            status = check_portal_online(cfg.get("server", ""))
+                            campus_value = status.get("campus")
+                            if campus_value is None:
+                                campus_value = status.get("online") is not None
+                            campus = bool(campus_value)
+                            if status.get("online") is True:
+                                ghost = True
+                                logs.append("  门户 chkstatus → 已在线（外网仍不可用）")
+                            elif status.get("online") is False:
+                                logs.append(f"  门户 chkstatus → 未在线（result={status.get('result')}）")
+                            else:
+                                logs.append(f"  门户 chkstatus → 无法确认：{status.get('error', '')}")
+                        else:
+                            logs.append("  未检测到校园网门户，可能未连接校园网")
             except Exception as e:
-                online, ghost, logs = False, False, [f"后台检测出错: {str(e)[:100]}"]
+                online, ghost, logs, campus = (
+                    False, False, [f"后台检测出错: {str(e)[:100]}"], False)
             self.after(0, lambda: self._handle_monitor_check(
-                online, ghost, list(logs), epoch, cfg))
+                online, ghost, list(logs), epoch, cfg, campus))
 
         threading.Thread(target=_run, daemon=True).start()
 
-    def _handle_monitor_check(self, online, ghost, logs, epoch, cfg):
+    def _handle_monitor_check(self, online, ghost, logs, epoch, cfg, campus=True):
         self._monitor_checking = False
         if self._quitting or not self._monitor_is_active():
             return
@@ -1884,6 +1938,7 @@ class MainWindow(ctk.CTk):
             self._is_logged_in = True
             self._connection_state = "online"
             self._monitor_seen_online = True
+            self._monitor_non_campus_logged = False
             self._monitor_failures = 0
             self._monitor_ghost_streak = 0
             self._set_status("已登录 ✓", "#2CC985")
@@ -1900,6 +1955,19 @@ class MainWindow(ctk.CTk):
                              "#FFA500" if ghost else "gray")
             self._schedule_monitor()
             return
+        if not campus:
+            self._is_logged_in = False
+            self._connection_state = "offline"
+            self._monitor_seen_online = False
+            self._set_status("未连接校园网", "gray")
+            if not self._monitor_non_campus_logged:
+                self._monitor_non_campus_logged = True
+                self._log(
+                    "后台监测：外网不可用且未检测到校园网门户，"
+                    "可能未连接校园网，不发送登录请求")
+            self._schedule_monitor()
+            return
+        self._monitor_non_campus_logged = False
         if ghost:
             if self._monitor_ghost_streak >= _MONITOR_GHOST_LIMIT:
                 self._suspend_monitor("连续多次检测到幽灵会话")
