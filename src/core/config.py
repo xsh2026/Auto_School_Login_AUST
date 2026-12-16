@@ -19,6 +19,7 @@ DEFAULT_CONFIG = {
     "monitor_start_time": "08:00",      # 监测时段开始（HH:MM）
     "monitor_end_time": "22:00",        # 监测时段结束（HH:MM）
     "monitor_manual_logout_guard": True,  # 最近有键鼠操作时视为可能手动断开，暂停自动重连
+    "minimize_on_close": False,     # 点击关闭窗口时最小化到系统托盘，而不是退出
     "silent_retry_minutes": 60,     # 静默模式最长重试时间（分钟），1~180
     "ui_theme": "dark",             # 界面主题：dark（战术 HUD）/ light（暖白 HUD）
 }
@@ -91,6 +92,7 @@ def load_config() -> dict:
                 merged.get("monitor_schedule_enabled", False))
             merged["monitor_manual_logout_guard"] = bool(
                 merged.get("monitor_manual_logout_guard", True))
+            merged["minimize_on_close"] = bool(merged.get("minimize_on_close", False))
             merged["monitor_start_time"] = _normalize_hhmm(
                 merged.get("monitor_start_time"), "08:00")
             merged["monitor_end_time"] = _normalize_hhmm(

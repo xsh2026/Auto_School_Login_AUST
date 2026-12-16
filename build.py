@@ -57,6 +57,8 @@ def build():
         "--hidden-import=customtkinter",
         "--hidden-import=requests",
         "--hidden-import=PIL",
+        "--hidden-import=pystray",
+        "--collect-submodules", "pystray",
         "--collect-data", "customtkinter",     # 收集 customtkinter 主题资源
     ]
 

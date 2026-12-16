@@ -166,6 +166,8 @@ class MainWindow(ctk.CTk):
 
         self.title("AUST 校园网自动登录")
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        self.bind("<Unmap>", self._on_window_unmap, add="+")
+        self.bind("<Map>", self._on_window_map, add="+")
         self._set_window_icon()
         self.geometry("600x620")
         self.minsize(560, 580)
@@ -213,6 +215,11 @@ class MainWindow(ctk.CTk):
         self._monitor_window_was_open = None
         self._monitor_seen_online = False
         self._monitor_pause_reason = "手动注销"
+        self._minimize_on_close = bool(initial_cfg.get("minimize_on_close", False))
+        self._tray_icon = None
+        self._tray_thread = None
+        self._hidden_to_tray = False
+        self._tray_logged_failure = False
         self._quitting = False
 
         self._build_ui()
@@ -290,38 +297,262 @@ class MainWindow(ctk.CTk):
         self.after(360, self._begin_network_checks)
 
     def _start_background_window(self):
-        """开机后台启动：不播放 HUD，直接最小化到任务栏并开始监测。"""
-        try:
-            self.deiconify()
-            self._center_window()
-            self.update_idletasks()
-            self.iconify()
-        except Exception:
-            pass
+        """开机后台启动：不播放 HUD，隐藏到系统托盘（失败则退回任务栏）并开始监测。"""
+        if not self._hide_to_tray():
+            try:
+                self.deiconify()
+                self._center_window()
+                self.update_idletasks()
+                self.iconify()
+            except Exception:
+                pass
         self.after(100, self._start_hud_fx)
         self.after(360, self._begin_network_checks)
 
     def _on_window_close(self):
-        """关闭窗口：后台监测开启时让用户选择最小化或退出。"""
-        if not self._background_monitor or self._quitting:
+        """关闭窗口：按配置最小化到托盘，或在后台监测时询问用户。"""
+        if self._quitting:
+            return
+        if self._minimize_on_close:
+            self._minimize_to_background()
+            return
+        if not self._background_monitor:
             self._quitting = True
             self.destroy()
             return
         choice = messagebox.askyesnocancel(
             "后台持续监测",
             "后台持续监测已开启。\n\n"
-            "是：最小化到任务栏，继续检测并自动重连\n"
+            "是：最小化到系统托盘（隐藏图标区），继续监测并自动重连\n"
             "否：退出程序并停止后台监测\n"
             "取消：返回程序",
             parent=self)
         if choice is None:
             return
         if choice:
-            self.iconify()
-            self._log("已最小化到后台，继续保持监测")
+            self._minimize_to_background()
             return
         self._quitting = True
         self.destroy()
+
+    # ---- 系统托盘 / 最小化到隐藏图标区 -------------------------------- #
+
+    def _post_to_ui(self, callback):
+        """Tray callbacks run on the icon thread; hop back to Tk's main loop."""
+        if self._quitting:
+            return
+        try:
+            self.after(0, callback)
+        except Exception:
+            pass
+
+    def _tray_disabled(self):
+        return os.environ.get("AUST_DISABLE_TRAY", "").strip().lower() in (
+            "1", "true", "yes", "on")
+
+    def _load_tray_image(self):
+        try:
+            from PIL import Image
+        except Exception:
+            return None
+        candidates = []
+        bundle_dir = getattr(sys, "_MEIPASS", None)
+        if bundle_dir:
+            candidates.extend([
+                os.path.join(bundle_dir, "src", "assets", "icon.png"),
+                os.path.join(bundle_dir, "src", "assets", "icon.ico"),
+            ])
+        project_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        candidates.extend([
+            os.path.join(project_root, "src", "assets", "icon.png"),
+            os.path.join(project_root, "src", "assets", "icon.ico"),
+        ])
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    image = Image.open(path)
+                    image.load()
+                    return image.convert("RGBA")
+                except Exception:
+                    continue
+        return None
+
+    def _run_tray_icon(self, icon):
+        try:
+            icon.run()
+        except Exception:
+            pass
+
+    def _ensure_tray_icon(self):
+        if self._tray_icon is not None:
+            return True
+        if self._tray_disabled():
+            return False
+        try:
+            import pystray
+        except Exception as exc:
+            if not self._tray_logged_failure:
+                self._tray_logged_failure = True
+                self._log(f"系统托盘不可用（{exc}），将退回到任务栏最小化")
+            return False
+        image = self._load_tray_image()
+        if image is None:
+            if not self._tray_logged_failure:
+                self._tray_logged_failure = True
+                self._log("系统托盘图标资源缺失，将退回到任务栏最小化")
+            return False
+
+        def _pause_enabled(item):
+            return bool(
+                self._background_monitor and not self._monitor_paused
+                and not self._monitor_suspended)
+
+        def _resume_enabled(item):
+            return bool(
+                self._background_monitor
+                and (self._monitor_paused or self._monitor_suspended))
+
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem(
+                    "显示主界面",
+                    lambda icon, item: self._post_to_ui(self._restore_from_tray),
+                    default=True),
+                pystray.MenuItem(
+                    "暂停自动重连",
+                    lambda icon, item: self._post_to_ui(self._pause_monitor_from_tray),
+                    enabled=_pause_enabled),
+                pystray.MenuItem(
+                    "恢复自动重连",
+                    lambda icon, item: self._post_to_ui(self._resume_monitor_from_tray),
+                    enabled=_resume_enabled),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "退出",
+                    lambda icon, item: self._post_to_ui(self._exit_from_tray)),
+            )
+            icon = pystray.Icon(
+                "AUST_School_Login", image, "AUST 校园网自动登录", menu)
+            self._tray_icon = icon
+            self._tray_thread = threading.Thread(
+                target=self._run_tray_icon, args=(icon,), daemon=True,
+                name="AUST-tray")
+            self._tray_thread.start()
+            return True
+        except Exception as exc:
+            self._tray_icon = None
+            if not self._tray_logged_failure:
+                self._tray_logged_failure = True
+                self._log(f"创建系统托盘失败（{exc}），将退回到任务栏最小化")
+            return False
+
+    def _stop_tray_icon(self):
+        icon = self._tray_icon
+        self._tray_icon = None
+        self._tray_thread = None
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
+
+    def _hide_to_tray(self):
+        if self._quitting:
+            return False
+        if not self._ensure_tray_icon():
+            return False
+        self._hidden_to_tray = True
+        try:
+            self.withdraw()
+        except Exception:
+            self._hidden_to_tray = False
+            return False
+        return True
+
+    def _minimize_to_background(self):
+        """优先隐藏到系统托盘；托盘不可用时退回任务栏最小化。"""
+        if self._hide_to_tray():
+            self._log("已最小化到系统托盘（任务栏隐藏图标区）")
+            return True
+        try:
+            self.iconify()
+        except Exception:
+            pass
+        self._log("系统托盘不可用，已最小化到任务栏")
+        return False
+
+    def _restore_from_tray(self):
+        if self._quitting:
+            return
+        self._hidden_to_tray = False
+        try:
+            self.deiconify()
+            self.state("normal")
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+
+    def _exit_from_tray(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        self.destroy()
+
+    def _pause_monitor_from_tray(self):
+        if not self._background_monitor or self._quitting:
+            return
+        if self._busy:
+            self._log("后台监测：正在执行登录/重连，请稍候再暂停自动重连")
+            return
+        self._monitor_epoch += 1
+        self._cancel_monitor_timer()
+        self._pause_monitor_for_manual_logout(
+            reason="托盘手动暂停",
+            log_message=(
+                "后台监测：已从托盘暂停自动重连；"
+                "可通过托盘「恢复自动重连」或界面「一键登录」恢复"))
+        if not self._is_logged_in:
+            self._set_status("已暂停自动重连", "#FFA500")
+
+    def _resume_monitor_from_tray(self):
+        if not self._background_monitor or self._quitting:
+            return
+        self._resume_monitor(
+            "后台监测：已从托盘恢复自动重连", immediate=True)
+        if self._is_logged_in:
+            self._set_status("已登录 ✓", "#2CC985")
+
+    def _on_window_unmap(self, event):
+        """标题栏最小化也会被隐藏到托盘，而不是留在任务栏。"""
+        if event.widget is not self or self._quitting:
+            return
+        if self._hidden_to_tray:
+            try:
+                if self.state() == "withdrawn":
+                    return
+            except Exception:
+                pass
+            # 例如另一实例通过 Win32 ShowWindow 恢复了托盘中的窗口。
+            self._hidden_to_tray = False
+        try:
+            self.after(40, self._check_minimized_to_tray)
+        except Exception:
+            pass
+
+    def _on_window_map(self, event):
+        if event.widget is self:
+            self._hidden_to_tray = False
+
+    def _check_minimized_to_tray(self):
+        if self._quitting or self._hidden_to_tray:
+            return
+        try:
+            if self.state() == "iconic" and self._hide_to_tray():
+                self._log("已最小化到系统托盘（任务栏隐藏图标区）")
+        except Exception:
+            pass
 
     def _start_hud_fx(self):
         if self._fx_timer_id is not None:
@@ -388,6 +619,7 @@ class MainWindow(ctk.CTk):
     def destroy(self):
         """窗口关闭时清理"""
         self._quitting = True
+        self._stop_tray_icon()
         if self._monitor_timer_id:
             try:
                 self.after_cancel(self._monitor_timer_id)
@@ -894,11 +1126,17 @@ class MainWindow(ctk.CTk):
             **time_combo_style)
         self.combo_end.pack(side="left")
 
+        guard_row = ctk.CTkFrame(form, fg_color=_PALETTE["surface_2"])
+        guard_row.grid(row=10, column=0, columnspan=2, sticky="w",
+                       padx=14, pady=(4, 4))
         self.switch_guard = ctk.CTkSwitch(
-            form, text="外部注销保护（最近有键鼠操作时暂停自动重连）",
+            guard_row, text="外部注销保护（最近有键鼠操作时暂停自动重连）",
             command=self._on_guard_changed, **switch_style)
-        self.switch_guard.grid(row=10, column=0, columnspan=2, sticky="w",
-                               padx=14, pady=(4, 4))
+        self.switch_guard.pack(side="left")
+        self.switch_close = ctk.CTkSwitch(
+            guard_row, text="关闭窗口时最小化",
+            command=self._on_close_minimize_changed, **switch_style)
+        self.switch_close.pack(side="left", padx=(18, 0))
 
         footer = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
         footer.pack(fill="x", pady=(4, 0))
@@ -1076,6 +1314,7 @@ class MainWindow(ctk.CTk):
             "monitor_start_time": self.combo_start.get(),
             "monitor_end_time": self.combo_end.get(),
             "monitor_manual_logout_guard": bool(self.switch_guard.get()),
+            "minimize_on_close": bool(self.switch_close.get()),
         })
         return config
 
@@ -1126,6 +1365,11 @@ class MainWindow(ctk.CTk):
             self.switch_guard.select()
         else:
             self.switch_guard.deselect()
+        self._minimize_on_close = bool(cfg.get("minimize_on_close", False))
+        if self._minimize_on_close:
+            self.switch_close.select()
+        else:
+            self.switch_close.deselect()
         self._monitor_window_was_open = self._monitor_window_is_open()
         self._update_monitor_indicator()
 
@@ -1311,7 +1555,7 @@ class MainWindow(ctk.CTk):
                 pass
         if hasattr(self, "lbl_silent_hint"):
             if self._background_monitor:
-                hint = "后台监测开启时，本项会让开机自启最小化到任务栏并持续监测，不会自动退出"
+                hint = "后台监测开启时，本项会让开机自启隐藏到系统托盘并持续监测，不会自动退出"
             else:
                 hint = "开启后，开机自启动只自动登录校园网，不显示此窗口"
             try:
@@ -1435,6 +1679,10 @@ class MainWindow(ctk.CTk):
     def _on_guard_changed(self):
         self._monitor_manual_logout_guard = bool(self.switch_guard.get())
         self._update_monitor_indicator()
+        self._do_auto_save()
+
+    def _on_close_minimize_changed(self):
+        self._minimize_on_close = bool(self.switch_close.get())
         self._do_auto_save()
 
     def _on_monitor_tick(self):

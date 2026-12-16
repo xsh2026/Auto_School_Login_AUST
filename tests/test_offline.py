@@ -494,6 +494,7 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cfg["monitor_start_time"], "08:00")
                 self.assertEqual(cfg["monitor_end_time"], "22:00")
                 self.assertTrue(cfg["monitor_manual_logout_guard"])
+                self.assertFalse(cfg["minimize_on_close"])
 
                 with open(path, "w", encoding="utf-8") as handle:
                     json.dump({
@@ -506,6 +507,7 @@ class ConfigTests(unittest.TestCase):
                         "monitor_start_time": "7:05",
                         "monitor_end_time": "25:99",
                         "monitor_manual_logout_guard": False,
+                        "minimize_on_close": True,
                     }, handle)
                 cfg = config.load_config()
                 self.assertEqual(cfg["silent_retry_minutes"], 180)
@@ -515,6 +517,7 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(cfg["monitor_start_time"], "07:05")
                 self.assertEqual(cfg["monitor_end_time"], "22:00")
                 self.assertFalse(cfg["monitor_manual_logout_guard"])
+                self.assertTrue(cfg["minimize_on_close"])
                 self.assertEqual(cfg["server"], "10.255.0.19")
 
                 self.assertTrue(config.save_config(cfg))

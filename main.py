@@ -97,6 +97,8 @@ def _activate_existing_window() -> bool:
         hwnd = user32.FindWindowW(None, "AUST 校园网自动登录")
         if not hwnd:
             return False
+        # A window hidden to the tray may be withdrawn; SW_SHOW first then restore.
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(hwnd)
         return True
