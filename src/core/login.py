@@ -10,18 +10,31 @@ import random
 import re
 import socket
 import time
+import uuid
 import requests
 import subprocess
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 # 官方 ePortal 手机页使用的 UA（2026-12 抓包验证；ePortal 的协议参数与该终端类型一致）
 _PORTAL_UA = (
     "Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro Fold) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Edg/159.0.0.0 Mobile Safari/537.36"
 )
+# 官方 ePortal PC 页使用的 UA（2026-12 联通 PC 抓包）
+_PC_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+)
 _JS_VERSION = "4.5.1"
 _EPORTAL_PORT = 801
 _MOBILE_TERMINAL_TYPE = "2"
+_PC_TERMINAL_TYPE = "1"
+
+# 2026-12 联通 PC 抓包：官方 PC 页使用 terminal_type=1、R6=0、mac_type=0、
+# 真实本机 MAC、桌面 UA、callback=dr1003。其余运营商沿用已核对的手机页参数。
+_PC_TERMINAL_ISPS = frozenset({"student_unicom", "unicom"})
+_LOCAL_MAC_CACHE = {}
 
 # 通用浏览器 Headers
 _HEADERS = {
@@ -35,10 +48,13 @@ _session = requests.Session()
 _session.headers.update(_HEADERS)
 
 
-def _preflight(server: str) -> bool:
+def _preflight(server: str, headers: dict = None) -> bool:
     """预访问门户页面，获取 PHPSESSID Cookie"""
     try:
-        _session.get(f"http://{server}/", timeout=5)
+        if headers:
+            _session.get(f"http://{server}/", timeout=5, headers=headers)
+        else:
+            _session.get(f"http://{server}/", timeout=5)
         return True
     except Exception:
         return False
@@ -78,6 +94,176 @@ def get_local_ip(server: str) -> str:
             return sock.getsockname()[0]
     except Exception:
         return ""
+
+
+def terminal_mode_for_isp(isp: str) -> str:
+    """Return 'pc' for carriers captured on the PC portal, else 'mobile'."""
+    return "pc" if str(isp or "").strip().lower() in _PC_TERMINAL_ISPS else "mobile"
+
+
+def _normalize_mac(value) -> str:
+    """Normalize AA-BB-... / aa:bb:... to 12 lowercase hex chars; reject zeros."""
+    text = re.sub(r"[^0-9A-Fa-f]", "", str(value or "")).lower()
+    if len(text) != 12 or text == "000000000000":
+        return ""
+    return text
+
+
+def _windows_mac_for_ip(ip: str) -> str:
+    """Fast Windows MAC lookup via GetAdaptersInfo (ctypes); no PowerShell."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IP_ADDR_STRING(ctypes.Structure):
+            pass
+
+        IP_ADDR_STRING._fields_ = [
+            ("Next", ctypes.POINTER(IP_ADDR_STRING)),
+            ("IpAddress", ctypes.c_char * 16),
+            ("IpMask", ctypes.c_char * 16),
+            ("Context", wintypes.DWORD),
+        ]
+
+        class IP_ADAPTER_INFO(ctypes.Structure):
+            pass
+
+        IP_ADAPTER_INFO._fields_ = [
+            ("Next", ctypes.POINTER(IP_ADAPTER_INFO)),
+            ("ComboIndex", wintypes.DWORD),
+            ("AdapterName", ctypes.c_char * 260),
+            ("Description", ctypes.c_char * 132),
+            ("AddressLength", ctypes.c_uint),
+            ("Address", ctypes.c_ubyte * 8),
+            ("Index", wintypes.DWORD),
+            ("Type", ctypes.c_uint),
+            ("DhcpEnabled", ctypes.c_uint),
+            ("CurrentIpAddress", ctypes.POINTER(IP_ADDR_STRING)),
+            ("IpAddressList", IP_ADDR_STRING),
+            ("GatewayList", IP_ADDR_STRING),
+            ("DhcpServer", IP_ADDR_STRING),
+            ("HaveWins", ctypes.c_int),
+            ("PrimaryWinsServer", IP_ADDR_STRING),
+            ("SecondaryWinsServer", IP_ADDR_STRING),
+            ("LeaseObtained", wintypes.DWORD),
+            ("LeaseExpires", wintypes.DWORD),
+        ]
+
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        get_adapters_info = iphlpapi.GetAdaptersInfo
+        get_adapters_info.argtypes = [
+            ctypes.POINTER(IP_ADAPTER_INFO),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        get_adapters_info.restype = wintypes.DWORD
+        size = wintypes.ULONG(0)
+        rc = get_adapters_info(None, ctypes.byref(size))
+        if rc not in (0, 111) or not size.value:
+            size = wintypes.ULONG(16384)
+        buffer = (ctypes.c_ubyte * size.value)()
+        rc = get_adapters_info(
+            ctypes.cast(buffer, ctypes.POINTER(IP_ADAPTER_INFO)),
+            ctypes.byref(size))
+        if rc != 0:
+            return ""
+        pointer = ctypes.cast(buffer, ctypes.POINTER(IP_ADAPTER_INFO))
+        fallback = ""
+        visited = 0
+        while pointer and visited < 64:
+            visited += 1
+            info = pointer.contents
+            length = max(0, min(8, int(info.AddressLength or 0)))
+            mac = _normalize_mac(bytes(info.Address[:length]).hex())
+            addresses = []
+            node = ctypes.pointer(info.IpAddressList)
+            seen_nodes = 0
+            while node and seen_nodes < 64:
+                seen_nodes += 1
+                address = node.contents.IpAddress.decode("ascii", "ignore").strip()
+                if address:
+                    addresses.append(address)
+                node = node.contents.Next
+            if mac:
+                if ip and ip in addresses:
+                    return mac
+                if not fallback and any(
+                        address not in ("0.0.0.0", "127.0.0.1")
+                        for address in addresses):
+                    fallback = mac
+            pointer = info.Next
+        return fallback
+    except Exception:
+        return ""
+
+
+def get_local_mac(server: str = "", local_ip: str = "") -> str:
+    """获取访问认证服务器所用网卡的 MAC（小写 12 位十六进制）。
+
+    联通 PC 抓包中官方页面会带上真实本机 MAC；优先按本机 IP 匹配网卡，
+    读不到时回退到默认路由网卡，再回退到 uuid.getnode()。
+    结果按 IP 缓存，避免每次登录都启动 PowerShell。
+    """
+    ip = str(local_ip or "").strip()
+    if not ip and server:
+        ip = get_local_ip(server)
+    cache_key = ip or str(server or "")
+    if cache_key in _LOCAL_MAC_CACHE:
+        return _LOCAL_MAC_CACHE[cache_key]
+    mac = ""
+    if os.name == "nt":
+        mac = _windows_mac_for_ip(ip)
+    if not mac and os.name == "nt":
+        try:
+            safe_ip = ip if re.fullmatch(r"[0-9A-Fa-f:.]+", ip) else ""
+            script = (
+                "$ErrorActionPreference='SilentlyContinue';"
+                f"$ip='{safe_ip}';$addr=$null;"
+                "if($ip){$addr=Get-NetIPAddress -AddressFamily IPv4 "
+                "-IPAddress $ip | Select-Object -First 1};"
+                "if(-not $addr){$route=Get-NetRoute -AddressFamily IPv4 "
+                "-DestinationPrefix '0.0.0.0/0' | "
+                "Sort-Object @{Expression={[int]$_.RouteMetric + "
+                "[int]$_.InterfaceMetric}} | Select-Object -First 1;"
+                "if($route){$addr=[pscustomobject]@{"
+                "InterfaceIndex=$route.InterfaceIndex}}};"
+                "if($addr){$a=Get-NetAdapter -InterfaceIndex "
+                "$addr.InterfaceIndex | Select-Object -First 1;"
+                "if($a){[Console]::Out.Write($a.MacAddress)}}"
+            )
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive",
+                 "-Command", script],
+                capture_output=True, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            mac = _normalize_mac(
+                (proc.stdout or b"").decode("utf-8", errors="ignore"))
+        except Exception:
+            mac = ""
+    if not mac:
+        try:
+            node = uuid.getnode()
+            # 本地管理/组播位为 1 时不是稳定的物理 MAC
+            if not ((node >> 40) & 1):
+                mac = _normalize_mac(f"{node:012x}")
+        except Exception:
+            mac = ""
+    if mac:
+        _LOCAL_MAC_CACHE[cache_key] = mac
+    return mac
+
+
+def _login_request_headers(url: str):
+    """PC 终端登录请求使用桌面 UA（与抓包一致）；其余沿用手机 UA。"""
+    try:
+        query = parse_qs(urlparse(url).query)
+        terminal_type = (query.get("terminal_type") or [""])[0]
+        if terminal_type == _PC_TERMINAL_TYPE:
+            return {"User-Agent": _PC_UA}
+    except Exception:
+        pass
+    return None
 
 
 def _account_with_suffix(username: str, isp: str) -> str:
@@ -297,6 +483,7 @@ def build_login_url(username: str, password: str, isp: str, server: str, context
     """
     base = _base_url(server)
     account = _account_with_suffix(username, isp)
+    terminal_mode = terminal_mode_for_isp(isp)
     context = context if context is not None else fetch_portal_context(server)
 
     if not context:
@@ -317,15 +504,29 @@ def build_login_url(username: str, password: str, isp: str, server: str, context
         )
 
     local_ip = context.get("local_ip") or get_local_ip(server)
+    if terminal_mode == "pc":
+        terminal_type = _PC_TERMINAL_TYPE
+        portal_ua = _PC_UA
+        r6_value = "0"
+        mac_type = "0"
+        callback = "dr1003"
+        local_mac = get_local_mac(server, local_ip) or "000000000000"
+    else:
+        terminal_type = _MOBILE_TERMINAL_TYPE
+        portal_ua = _PORTAL_UA
+        r6_value = "1"
+        mac_type = "1"
+        callback = "dr1004"
+        local_mac = "000000000000"
     params = [
-        ("callback", "dr1004"),
+        ("callback", callback),
         ("DDDDD", account),
         ("upass", password),
         ("0MKKey", "123456"),
         ("R1", "0"),
         ("R2", ""),
         ("R3", "0"),
-        ("R6", "1" if _MOBILE_TERMINAL_TYPE == "2" else "0"),
+        ("R6", r6_value),
         ("para", "00"),
         ("v6ip", ""),
         ("R7", "0"),
@@ -334,14 +535,14 @@ def build_login_url(username: str, password: str, isp: str, server: str, context
         ("wlan_user_ip", local_ip),
         ("wlan_user_ipv6", ""),
         ("authex_enable", ""),
-        ("wlan_user_mac", "000000000000"),
+        ("wlan_user_mac", local_mac),
         ("wlan_ac_name", ""),
         ("jsVersion", _JS_VERSION),
-        ("terminal_type", _MOBILE_TERMINAL_TYPE),
+        ("terminal_type", terminal_type),
         ("lang", "zh-cn"),
-        ("user_agent", _PORTAL_UA),
+        ("user_agent", portal_ua),
         ("enable_r3", str(context.get("enable_r3", 0))),
-        ("mac_type", "1"),
+        ("mac_type", mac_type),
         ("rcn", ""),
         ("operate", "portal_login"),
         ("business_type", "1"),
@@ -362,10 +563,17 @@ def send_login_request(url: str, server: str, timeout: int = 10) -> dict:
     """
     try:
         # 步骤1: 预访问门户页面
-        _preflight(server)
+        headers = _login_request_headers(url)
+        if headers:
+            _preflight(server, headers=headers)
+        else:
+            _preflight(server)
 
         # 步骤2: 发送登录请求
-        resp = _session.get(url, timeout=timeout)
+        if headers:
+            resp = _session.get(url, timeout=timeout, headers=headers)
+        else:
+            resp = _session.get(url, timeout=timeout)
         text = resp.text.strip()
 
         # 解析 JSONP 响应
@@ -462,6 +670,8 @@ def check_login_status(server: str) -> dict:
         # 用全新 Session 发送状态查询请求
         fresh = requests.Session()
         fresh.headers.update(_HEADERS)
+        if terminal_mode_for_isp(isp) == "pc":
+            fresh.headers.update({"User-Agent": _PC_UA})
 
         # 预访问获取 Cookie
         try:

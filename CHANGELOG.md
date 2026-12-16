@@ -2,6 +2,29 @@
 
 本项目版本号定义在 `src/version.py`（`APP_VERSION`），GitHub Release tag 使用 `vX.Y.Z` 格式，两者保持同步。
 
+## [2.6.1] - 2026-12-16
+
+### 修复
+- **学生联通改用 PC 终端参数**（基于 2026-12-16 联通 PC 抓包）：
+  - `terminal_type=1`、`R6=0`、`mac_type=0`、桌面 UA、`callback=dr1003`
+  - `wlan_user_mac` 发送真实本机网卡 MAC（不再固定 `000000000000`）
+  - 登录请求的 HTTP `User-Agent` 同步使用桌面 UA
+  - 其他运营商（电信/移动/免费/教职工）继续沿用已核对的手机页参数，不做改动
+- 新增本机 MAC 获取：Windows 优先 `GetAdaptersInfo`（ctypes，约数毫秒）按本机 IP 匹配网卡；失败回退 PowerShell / `uuid.getnode()`；结果按 IP 缓存
+- 抓包核对结果：
+  - 联通登录成功返回 `result=1`，`uid` 与请求账号一致且带 `@unicom` 后缀
+  - `DDDDD` 与 `user_account` 相同、均为带后缀完整账号；`upass` 与 `user_password` 相同
+  - 请求参数顺序、`0MKKey=123456`、`R1=0/R2=/R3=0/R6=0/R7=0/para=00`、`jsVersion=4.5.1`、`enable_r3=0`、`operate=portal_login`、`business_type=1` 等与程序生成结果逐项一致
+- 新增离线契约测试：`test_unicom_pc_url_matches_captured_contract`、`test_unicom_pc_login_uses_desktop_ua_headers`、`test_mac_normalization_and_fast_lookup`
+
+### 说明
+- 未使用抓包中的真实账号/密码做线上登录验证，避免挤掉当前会话；已用抓包参数契约与本地 MAC 检测做离线校验，需用联通账号实测
+- 抓包中的 `loadConfig` 带 `wlan_vlan_id=110`；程序传 `1` 也能读取到相同的 `program_index/page_index` 与页面配置，未改动
+- 抓包文件与账号/密码不进入仓库；测试只保留非敏感字段契约
+
+### 验证
+- 单元测试：`85 passed, 10 subtests passed`
+
 ## [2.6.0] - 2026-12-16
 
 ### 界面流畅度

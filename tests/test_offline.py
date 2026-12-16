@@ -233,6 +233,122 @@ class LoginProtocolTests(unittest.TestCase):
             with self.subTest(isp=isp):
                 self.assertEqual(login._account_with_suffix("demo", isp), "demo" + suffix)
 
+    def test_unicom_uses_pc_terminal_mode(self):
+        self.assertEqual(login.terminal_mode_for_isp("student_unicom"), "pc")
+        self.assertEqual(login.terminal_mode_for_isp("unicom"), "pc")
+        for isp in ("student_telecom", "student_mobile", "student_free",
+                    "teacher", "telecom", "mobile"):
+            self.assertEqual(login.terminal_mode_for_isp(isp), "mobile")
+
+    def test_mac_normalization_and_fast_lookup(self):
+        self.assertEqual(login._normalize_mac("C8-53-09-D8-A7-8C"), "c85309d8a78c")
+        self.assertEqual(login._normalize_mac("c8:53:09:d8:a7:8c"), "c85309d8a78c")
+        self.assertEqual(login._normalize_mac("00-00-00-00-00-00"), "")
+        self.assertEqual(login._normalize_mac("not-a-mac"), "")
+        old_helper = login._windows_mac_for_ip
+        old_cache = dict(login._LOCAL_MAC_CACHE)
+        login._LOCAL_MAC_CACHE.clear()
+        login._windows_mac_for_ip = lambda ip: "001122334455"
+        try:
+            if os.name == "nt":
+                self.assertEqual(
+                    login.get_local_mac("10.255.0.19", "10.0.0.2"), "001122334455")
+                # 第二次应命中缓存，不再调用底层查询
+                login._windows_mac_for_ip = lambda ip: "ffffffffffff"
+                self.assertEqual(
+                    login.get_local_mac("10.255.0.19", "10.0.0.2"), "001122334455")
+        finally:
+            login._windows_mac_for_ip = old_helper
+            login._LOCAL_MAC_CACHE.clear()
+            login._LOCAL_MAC_CACHE.update(old_cache)
+
+    def test_unicom_pc_url_matches_captured_contract(self):
+        """契约来自 2026-12-16 联通 PC 抓包；此处只保留非敏感字段。"""
+        context = {
+            "program_index": "TESTPROG",
+            "page_index": "TESTPAGE",
+            "enable_r3": 0,
+            "local_ip": "10.0.92.214",
+        }
+        old_fetch = login.fetch_portal_context
+        old_random = login._random_v
+        old_mac = login.get_local_mac
+        login.fetch_portal_context = lambda server, timeout=5: dict(context)
+        login._random_v = lambda: "1117"
+        login.get_local_mac = lambda server="", local_ip="": "001122334455"
+        try:
+            url = login.build_login_url(
+                "u", "p", "student_unicom", "10.255.0.19")
+        finally:
+            login.fetch_portal_context = old_fetch
+            login._random_v = old_random
+            login.get_local_mac = old_mac
+
+        parsed = urlparse(url)
+        self.assertEqual(parsed.path, "/drcom/login")
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        data = dict(pairs)
+        self.assertEqual(data["callback"], "dr1003")
+        self.assertEqual(data["DDDDD"], "u@unicom")
+        self.assertEqual(data["user_account"], "u@unicom")
+        self.assertEqual(data["R1"], "0")
+        self.assertEqual(data["R2"], "")
+        self.assertEqual(data["R3"], "0")
+        self.assertEqual(data["R6"], "0")
+        self.assertEqual(data["R7"], "0")
+        self.assertEqual(data["para"], "00")
+        self.assertEqual(data["v6ip"], "")
+        self.assertEqual(data["wlan_user_ip"], "10.0.92.214")
+        self.assertEqual(data["wlan_user_mac"], "001122334455")
+        self.assertEqual(data["jsVersion"], "4.5.1")
+        self.assertEqual(data["terminal_type"], "1")
+        self.assertEqual(data["user_agent"], login._PC_UA)
+        self.assertEqual(data["enable_r3"], "0")
+        self.assertEqual(data["mac_type"], "0")
+        self.assertEqual(data["operate"], "portal_login")
+        self.assertEqual(data["business_type"], "1")
+        self.assertEqual(data["program_index"], "TESTPROG")
+        self.assertEqual(data["page_index"], "TESTPAGE")
+        self.assertEqual(data["v"], "1117")
+        self.assertEqual([k for k, _ in pairs], [
+            "callback", "DDDDD", "upass", "0MKKey", "R1", "R2", "R3",
+            "R6", "para", "v6ip", "R7", "user_account", "user_password",
+            "wlan_user_ip", "wlan_user_ipv6", "authex_enable",
+            "wlan_user_mac", "wlan_ac_name", "jsVersion", "terminal_type",
+            "lang", "user_agent", "enable_r3", "mac_type", "rcn", "operate",
+            "business_type", "program_index", "page_index", "v", "lang",
+        ])
+        self.assertEqual([v for k, v in pairs if k == "lang"], ["zh-cn", "zh"])
+
+    def test_unicom_pc_login_uses_desktop_ua_headers(self):
+        seen_headers = []
+
+        class RecordingSession:
+            def get(self, url, **kwargs):
+                seen_headers.append(kwargs.get("headers"))
+                return FakeResponse('dr1003({"result":1,"msga":"ok"});')
+
+        old_session = login._session
+        old_preflight = login._preflight
+        old_verify = login._verify_login
+        login._session = RecordingSession()
+        login._preflight = lambda server, headers=None: True
+        login._verify_login = lambda server, data: {
+            "success": True, "message": "登录成功 ✓", "raw": str(data)}
+        try:
+            result = login.send_login_request(
+                "http://10.255.0.19/drcom/login?callback=dr1003"
+                "&DDDDD=u%40unicom&terminal_type=1&mac_type=0",
+                "10.255.0.19")
+        finally:
+            login._session = old_session
+            login._preflight = old_preflight
+            login._verify_login = old_verify
+        self.assertTrue(result["success"])
+        self.assertTrue(seen_headers)
+        self.assertEqual(seen_headers[-1], {"User-Agent": login._PC_UA})
+        self.assertNotIn("Mobile", seen_headers[-1]["User-Agent"])
+
     def test_check_portal_online_uses_readonly_chkstatus(self):
         old_session = login._session
         old_fetch = login.fetch_portal_context
