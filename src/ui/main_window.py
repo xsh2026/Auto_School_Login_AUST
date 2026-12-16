@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import datetime
+import webbrowser
 import concurrent.futures
 import tkinter as tk
 import customtkinter as ctk
@@ -18,6 +19,10 @@ from core.login import (
     check_portal_online,
 )
 from core.config import load_config, save_config, ISP_LABELS
+from core.updater import (
+    check_latest_release, UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
+)
+from version import APP_VERSION
 from ui.hud_splash import HudSplash
 from ui.hud_widgets import HudActivityBar, HudButton, HudPulse
 from ui.window_utils import center_window_native
@@ -227,6 +232,18 @@ class MainWindow(ctk.CTk):
         self._tray_thread = None
         self._hidden_to_tray = False
         self._tray_logged_failure = False
+        self._auto_check_updates = bool(initial_cfg.get("auto_check_updates", True))
+        try:
+            self._last_update_check = max(
+                0, int(initial_cfg.get("last_update_check", 0) or 0))
+        except (TypeError, ValueError):
+            self._last_update_check = 0
+        self._skipped_update_version = str(
+            initial_cfg.get("skipped_update_version", "") or "").strip()
+        self._update_checking = False
+        self._update_check_timer_id = None
+        self._pending_update = None
+        self._pending_update_timer_id = None
         self._quitting = False
 
         self._build_ui()
@@ -441,6 +458,10 @@ class MainWindow(ctk.CTk):
                     enabled=_resume_enabled),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(
+                    "检查更新",
+                    lambda icon, item: self._post_to_ui(self._check_update_from_tray)),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
                     "退出",
                     lambda icon, item: self._post_to_ui(self._exit_from_tray)),
             )
@@ -560,6 +581,13 @@ class MainWindow(ctk.CTk):
         if event.widget is self:
             self._hidden_to_tray = False
             self._start_hud_fx()
+            if (self._pending_update is not None
+                    and self._pending_update_timer_id is None):
+                try:
+                    self._pending_update_timer_id = self.after(
+                        900, self._present_pending_update)
+                except Exception:
+                    self._pending_update_timer_id = None
 
     def _check_minimized_to_tray(self):
         if self._quitting or self._hidden_to_tray:
@@ -619,7 +647,7 @@ class MainWindow(ctk.CTk):
             busy = bool(
                 self._busy or self._network_probe_active
                 or self._diag_jobs > 0 or self._auto_retry_timer_id
-                or self._monitor_checking)
+                or self._monitor_checking or self._update_checking)
             if self._activity_bar is not None:
                 self._activity_bar.set_active(busy)
                 if busy:
@@ -634,6 +662,236 @@ class MainWindow(ctk.CTk):
             return
         self._startup_started = True
         self._check_network_once()
+        self._schedule_auto_update_check(3000)
+
+    # ==================== 检查更新（第一阶段：检查 + 提示） ====================
+
+    def _persist_update_state(self, **kwargs):
+        try:
+            cfg = load_config()
+            cfg.update(kwargs)
+            save_config(cfg)
+        except Exception as exc:
+            self._log(f"保存更新设置失败：{str(exc)[:80]}")
+
+    def _cancel_update_check_timer(self):
+        timer = self._update_check_timer_id
+        self._update_check_timer_id = None
+        if timer:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+
+    def _cancel_pending_update_prompt(self):
+        timer = self._pending_update_timer_id
+        self._pending_update_timer_id = None
+        if timer:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+
+    def _schedule_auto_update_check(self, delay_ms=None):
+        self._cancel_update_check_timer()
+        if self._quitting or not self._auto_check_updates:
+            return
+        if delay_ms is None:
+            now = time.time()
+            due_at = self._last_update_check + UPDATE_CHECK_INTERVAL_SECONDS
+            if self._last_update_check <= 0 or due_at <= now:
+                delay_ms = 5000
+            else:
+                delay_ms = max(5000, int((due_at - now) * 1000))
+        try:
+            self._update_check_timer_id = self.after(
+                max(500, int(delay_ms)), self._maybe_auto_update_check)
+        except Exception:
+            self._update_check_timer_id = None
+
+    def _maybe_auto_update_check(self):
+        self._update_check_timer_id = None
+        if self._quitting or not self._auto_check_updates:
+            return
+        if self._update_checking:
+            self._schedule_auto_update_check(60000)
+            return
+        if (self._last_update_check > 0
+                and time.time() - self._last_update_check
+                < UPDATE_CHECK_INTERVAL_SECONDS):
+            self._schedule_auto_update_check()
+            return
+        self._start_update_check(manual=False)
+
+    def _on_auto_update_changed(self):
+        self._auto_check_updates = bool(self.switch_update.get())
+        self._persist_update_state(auto_check_updates=self._auto_check_updates)
+        if self._auto_check_updates:
+            self._log("自动检查更新已开启（每天最多检查一次）")
+            self._schedule_auto_update_check(1500)
+        else:
+            self._cancel_update_check_timer()
+            self._log("自动检查更新已关闭")
+
+    def _on_check_update_clicked(self):
+        if self._update_checking:
+            self._log("正在检查更新，请稍候...")
+            return
+        self._start_update_check(manual=True)
+
+    def _check_update_from_tray(self):
+        """托盘“检查更新”：先恢复窗口，再复用界面的检查流程。"""
+        self._restore_from_tray()
+        pending = self._pending_update
+        if pending is not None:
+            self._pending_update = None
+            self._cancel_pending_update_prompt()
+            try:
+                self._pending_update_timer_id = self.after(
+                    300, lambda: self._show_update_prompt(pending))
+            except Exception:
+                pass
+        else:
+            try:
+                self.after(350, self._on_check_update_clicked)
+            except Exception:
+                pass
+
+    def _restore_update_button(self):
+        try:
+            self.btn_check_update.configure(state="normal", text="检查更新")
+        except Exception:
+            pass
+
+    def _start_update_check(self, manual):
+        if self._quitting or self._update_checking:
+            return
+        self._cancel_update_check_timer()
+        self._update_checking = True
+        try:
+            self.btn_check_update.configure(state="disabled", text="检查中...")
+        except Exception:
+            pass
+        self._log("正在检查新版本..." if manual else "自动检查新版本...")
+
+        def _run():
+            try:
+                result = check_latest_release(APP_VERSION)
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc)}
+            self.after(0, lambda: self._handle_update_result(result, manual))
+
+        threading.Thread(
+            target=_run, daemon=True, name="AUST-update-check").start()
+
+    def _handle_update_result(self, result, manual):
+        self._update_checking = False
+        self._restore_update_button()
+        if self._quitting:
+            return
+        # 无论成功失败都记录本次尝试时间，避免每次启动都重复请求 GitHub。
+        self._last_update_check = int(time.time())
+        self._persist_update_state(last_update_check=self._last_update_check)
+        if not result.get("ok"):
+            error = str(result.get("error") or "未知错误")
+            self._log(f"检查更新失败：{error}")
+            if manual:
+                messagebox.showwarning(
+                    "检查更新",
+                    f"检查更新失败：\n{error}\n\n"
+                    "可以稍后重试，或手动访问 GitHub Releases 页面。",
+                    parent=self)
+            self._schedule_auto_update_check()
+            return
+        if result.get("tls_fallback"):
+            self._log(
+                "检查更新：当前网络/加速器替换了 HTTPS 证书，已降级读取版本信息；"
+                "下载请通过浏览器访问 GitHub Release 页面")
+        if result.get("update_available"):
+            tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
+            if not manual and tag.lstrip("vV") == self._skipped_update_version.lstrip("vV"):
+                self._pending_update = None
+                self._log(f"自动检查更新：发现新版本 {tag}，此前已选择跳过")
+                self._schedule_auto_update_check()
+                return
+            try:
+                visible = (not self._hidden_to_tray
+                           and self.state() == "normal")
+            except Exception:
+                visible = False
+            if visible:
+                self._pending_update = None
+                self._show_update_prompt(result)
+            else:
+                self._pending_update = result
+                self._notify_update_available(result)
+        else:
+            self._pending_update = None
+            self._log(f"检查更新：当前已是最新版本 v{APP_VERSION}")
+            if manual:
+                messagebox.showinfo(
+                    "检查更新",
+                    f"当前已是最新版本 v{APP_VERSION}。",
+                    parent=self)
+        self._schedule_auto_update_check()
+
+    def _notify_update_available(self, result):
+        tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
+        self._log(f"自动检查更新：发现新版本 {tag}，打开主界面后可查看下载")
+        icon = self._tray_icon
+        if icon is not None:
+            try:
+                icon.notify(
+                    f"发现新版本 {tag}，打开主界面查看下载。",
+                    "AUST 校园网自动登录")
+            except Exception:
+                pass
+
+    def _present_pending_update(self):
+        self._pending_update_timer_id = None
+        pending = self._pending_update
+        if pending is None or self._quitting:
+            return
+        try:
+            visible = (not self._hidden_to_tray
+                       and self.state() == "normal")
+        except Exception:
+            visible = False
+        if not visible:
+            return
+        self._pending_update = None
+        self._show_update_prompt(pending)
+
+    def _show_update_prompt(self, result):
+        tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
+        latest = str(result.get("latest") or tag.lstrip("vV"))
+        notes = str(result.get("release_notes") or "").strip()
+        if len(notes) > 600:
+            notes = notes[:600].rstrip() + "\n…"
+        release_url = str(result.get("release_url") or RELEASES_PAGE)
+        message = f"当前版本：v{APP_VERSION}\n最新版本：{latest}"
+        if notes:
+            message += f"\n\n{notes}"
+        message += (
+            "\n\n是：打开 GitHub 下载页面\n"
+            "否：跳过此版本（不再自动提醒）\n"
+            "取消：稍后提醒")
+        choice = messagebox.askyesnocancel("发现新版本", message, parent=self)
+        if choice is True:
+            try:
+                opened = bool(webbrowser.open(release_url))
+            except Exception:
+                opened = False
+            if opened:
+                self._log(f"已打开新版本 {tag} 的下载页面")
+            else:
+                self._log(f"打开浏览器失败，请手动访问：{release_url}")
+        elif choice is False:
+            self._skipped_update_version = tag
+            self._persist_update_state(skipped_update_version=tag)
+            self._log(f"已跳过新版本 {tag}（手动检查时仍会提示）")
+        else:
+            self._log(f"已稍后提醒新版本 {tag}")
 
     def _center_window(self):
         if center_window_native(self, offset_y=0):
@@ -664,6 +922,18 @@ class MainWindow(ctk.CTk):
             except Exception:
                 pass
             self._interval_apply_timer_id = None
+        if self._update_check_timer_id:
+            try:
+                self.after_cancel(self._update_check_timer_id)
+            except Exception:
+                pass
+            self._update_check_timer_id = None
+        if self._pending_update_timer_id:
+            try:
+                self.after_cancel(self._pending_update_timer_id)
+            except Exception:
+                pass
+            self._pending_update_timer_id = None
         if self._hud is not None:
             try:
                 self._hud.destroy()
@@ -1109,6 +1379,13 @@ class MainWindow(ctk.CTk):
             button_color=("#f8f4ec", "#f2eee6"),
             button_hover_color=("#ffffff", "#ffffff"),
             text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=11))
+        update_switch_style = dict(
+            switch_width=28, switch_height=16, corner_radius=8,
+            fg_color=("#c9c1b2", "#333b46"),
+            progress_color=("#8f6b32", "#d8b67e"),
+            button_color=("#f8f4ec", "#f2eee6"),
+            button_hover_color=("#ffffff", "#ffffff"),
+            text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=9))
 
         self.switch_auto = ctk.CTkSwitch(
             form, text="开机自动启动本程序",
@@ -1209,10 +1486,22 @@ class MainWindow(ctk.CTk):
         ctk.CTkLabel(
             footer, text="▣  密码仅保存在本地 config.json 中",
             font=ctk.CTkFont(size=10), text_color=_PALETTE["faint"]).pack(side="left")
-        ctk.CTkLabel(
-            footer, text="NO CLOUD SYNC", anchor="e",
-            font=ctk.CTkFont(family="Consolas", size=8),
-            text_color=_PALETTE["faint"]).pack(side="right")
+        self.btn_check_update = HudButton(
+            footer, colors=self._raw, bg_key="surface",
+            text="检查更新", width=82, height=30, shape="mini",
+            variant="ghost", font_size=10,
+            command=self._on_check_update_clicked)
+        self.btn_check_update.pack(side="right")
+        self.switch_update = ctk.CTkSwitch(
+            footer, text="自动检查更新",
+            command=self._on_auto_update_changed,
+            **update_switch_style)
+        self.switch_update.pack(side="right", padx=(0, 10))
+        self.lbl_version = ctk.CTkLabel(
+            footer, text=f"v{APP_VERSION}",
+            font=ctk.CTkFont(family="Consolas", size=9),
+            text_color=_PALETTE["faint"])
+        self.lbl_version.pack(side="right", padx=(0, 8))
 
     # ==================== 主题 / 标签切换 ====================
 
@@ -1386,6 +1675,9 @@ class MainWindow(ctk.CTk):
             "monitor_manual_logout_guard": bool(self.switch_guard.get()),
             "minimize_on_close": bool(self.switch_close.get()),
             "monitor_interval_seconds": interval,
+            "auto_check_updates": bool(self.switch_update.get()),
+            "last_update_check": self._last_update_check,
+            "skipped_update_version": self._skipped_update_version,
         })
         return config
 
@@ -1448,6 +1740,20 @@ class MainWindow(ctk.CTk):
             self._monitor_interval_seconds = 30
         self.entry_interval.delete(0, "end")
         self.entry_interval.insert(0, str(self._monitor_interval_seconds))
+        self._auto_check_updates = bool(cfg.get("auto_check_updates", True))
+        try:
+            self._last_update_check = max(
+                0, int(cfg.get("last_update_check", 0) or 0))
+        except (TypeError, ValueError):
+            self._last_update_check = 0
+        self._skipped_update_version = str(
+            cfg.get("skipped_update_version", "") or "").strip()
+        if self._auto_check_updates:
+            self.switch_update.select()
+        else:
+            self.switch_update.deselect()
+        if hasattr(self, "lbl_version"):
+            self.lbl_version.configure(text=f"v{APP_VERSION}")
         self._monitor_window_was_open = self._monitor_window_is_open()
         self._update_monitor_indicator()
 

@@ -21,6 +21,9 @@ DEFAULT_CONFIG = {
     "monitor_manual_logout_guard": True,  # 最近有键鼠操作时视为可能手动断开，暂停自动重连
     "minimize_on_close": False,     # 点击关闭窗口时最小化到系统托盘，而不是退出
     "monitor_interval_seconds": 30,  # 后台监测间隔（秒），5~3600
+    "auto_check_updates": True,      # 自动检查 GitHub 新版本（第一阶段只提示/打开下载页）
+    "last_update_check": 0,          # 上次检查更新的 Unix 时间戳（秒）
+    "skipped_update_version": "",    # 用户选择“跳过此版本”的 tag
     "silent_retry_minutes": 60,     # 静默模式最长重试时间（分钟），1~180
     "ui_theme": "dark",             # 界面主题：dark（战术 HUD）/ light（暖白 HUD）
 }
@@ -99,6 +102,15 @@ def load_config() -> dict:
                     5, min(3600, int(merged.get("monitor_interval_seconds", 30))))
             except (TypeError, ValueError):
                 merged["monitor_interval_seconds"] = 30
+            merged["auto_check_updates"] = bool(
+                merged.get("auto_check_updates", True))
+            try:
+                merged["last_update_check"] = max(
+                    0, int(merged.get("last_update_check", 0) or 0))
+            except (TypeError, ValueError):
+                merged["last_update_check"] = 0
+            merged["skipped_update_version"] = str(
+                merged.get("skipped_update_version", "") or "").strip()
             merged["monitor_start_time"] = _normalize_hhmm(
                 merged.get("monitor_start_time"), "08:00")
             merged["monitor_end_time"] = _normalize_hhmm(

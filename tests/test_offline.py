@@ -18,6 +18,7 @@ import requests  # noqa: E402
 
 import core.config as config  # noqa: E402
 import core.login as login  # noqa: E402
+import core.updater as updater  # noqa: E402
 import main as app_main  # noqa: E402
 
 
@@ -496,6 +497,117 @@ class SilentRetryTests(unittest.TestCase):
         self.assertTrue(any("强制重连" in line for line in self.logs))
 
 
+class UpdateCheckTests(unittest.TestCase):
+    class FakeJsonResponse:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    def _patch_get(self, response=None, exc=None):
+        old_get = updater.requests.get
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            if exc is not None:
+                raise exc
+            return response
+
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        return calls
+
+    def test_version_compare_is_numeric_not_string(self):
+        self.assertEqual(updater.parse_version("v2.10.1"), (2, 10, 1))
+        self.assertTrue(updater.is_newer_version("2.10.0", "2.9.9"))
+        self.assertTrue(updater.is_newer_version("v2.2.1", "2.2.0"))
+        self.assertFalse(updater.is_newer_version("v2.2.0", "2.2.0"))
+        self.assertFalse(updater.is_newer_version("2.1.9", "2.2.0"))
+        self.assertFalse(updater.is_newer_version("bad", "2.2.0"))
+
+    def test_newer_release_detected_with_asset(self):
+        payload = {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/xsh2026/Auto_School_Login_AUST/releases/tag/v9.9.9",
+            "body": "changelog",
+            "published_at": "2026-12-16T00:00:00Z",
+            "assets": [{
+                "name": "AUST.exe",
+                "browser_download_url": "https://github.com/xsh2026/Auto_School_Login_AUST/releases/download/v9.9.9/AUST.exe",
+            }],
+        }
+        calls = self._patch_get(self.FakeJsonResponse(200, payload))
+        result = updater.check_latest_release("2.2.0")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["update_available"])
+        self.assertEqual(result["tag"], "v9.9.9")
+        self.assertEqual(result["latest"], "9.9.9")
+        self.assertEqual(
+            result["asset_url"],
+            "https://github.com/xsh2026/Auto_School_Login_AUST/releases/download/v9.9.9/AUST.exe")
+        self.assertFalse(result["tls_fallback"])
+        self.assertIn("releases/latest", calls[0][0])
+        self.assertIn("AUST-School-Login-Updater/2.2.0",
+                      calls[0][1]["headers"]["User-Agent"])
+        self.assertGreater(calls[0][1]["timeout"], 0)
+
+    def test_up_to_date_release(self):
+        payload = {"tag_name": "v2.2.0", "assets": []}
+        self._patch_get(self.FakeJsonResponse(200, payload))
+        result = updater.check_latest_release("2.2.0")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["update_available"])
+        self.assertEqual(result["asset_url"], "")
+
+    def test_http_error_is_reported(self):
+        self._patch_get(self.FakeJsonResponse(403, {"message": "rate limited"}))
+        result = updater.check_latest_release("2.2.0")
+        self.assertFalse(result["ok"])
+        self.assertIn("403", result["error"])
+
+    def test_network_error_is_reported(self):
+        self._patch_get(exc=requests.ConnectionError("offline"))
+        result = updater.check_latest_release("2.2.0")
+        self.assertFalse(result["ok"])
+        self.assertIn("网络请求失败", result["error"])
+
+    def test_untrusted_release_urls_are_replaced(self):
+        payload = {
+            "tag_name": "v9.9.9",
+            "html_url": "https://evil.example/release",
+            "assets": [{
+                "name": "AUST.exe",
+                "browser_download_url": "https://evil.example/AUST.exe",
+            }],
+        }
+        self._patch_get(self.FakeJsonResponse(200, payload))
+        result = updater.check_latest_release("2.2.0")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["release_url"], updater.RELEASES_PAGE)
+        self.assertEqual(result["asset_url"], "")
+
+    def test_ssl_certificate_fallback(self):
+        old_get = updater.requests.get
+        calls = []
+        payload = {"tag_name": "v9.9.9", "assets": []}
+
+        def fake_get(url, **kwargs):
+            calls.append(kwargs.get("verify"))
+            if kwargs.get("verify") is True:
+                raise requests.exceptions.SSLError("unable to verify leaf")
+            return self.FakeJsonResponse(200, payload)
+
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.check_latest_release("2.2.0")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["tls_fallback"])
+        self.assertEqual(calls, [True, False])
+
+
 class ConfigTests(unittest.TestCase):
     def test_defaults_clamp_and_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -513,6 +625,9 @@ class ConfigTests(unittest.TestCase):
                 self.assertTrue(cfg["monitor_manual_logout_guard"])
                 self.assertFalse(cfg["minimize_on_close"])
                 self.assertEqual(cfg["monitor_interval_seconds"], 30)
+                self.assertTrue(cfg["auto_check_updates"])
+                self.assertEqual(cfg["last_update_check"], 0)
+                self.assertEqual(cfg["skipped_update_version"], "")
 
                 with open(path, "w", encoding="utf-8") as handle:
                     json.dump({
@@ -527,6 +642,9 @@ class ConfigTests(unittest.TestCase):
                         "monitor_manual_logout_guard": False,
                         "minimize_on_close": True,
                         "monitor_interval_seconds": 9999,
+                        "auto_check_updates": False,
+                        "last_update_check": 1700000000,
+                        "skipped_update_version": "v2.9.0",
                     }, handle)
                 cfg = config.load_config()
                 self.assertEqual(cfg["silent_retry_minutes"], 180)
@@ -538,6 +656,9 @@ class ConfigTests(unittest.TestCase):
                 self.assertFalse(cfg["monitor_manual_logout_guard"])
                 self.assertTrue(cfg["minimize_on_close"])
                 self.assertEqual(cfg["monitor_interval_seconds"], 3600)
+                self.assertFalse(cfg["auto_check_updates"])
+                self.assertEqual(cfg["last_update_check"], 1700000000)
+                self.assertEqual(cfg["skipped_update_version"], "v2.9.0")
                 self.assertEqual(cfg["server"], "10.255.0.19")
 
                 self.assertTrue(config.save_config(cfg))
