@@ -23,7 +23,7 @@ from core.login import (
 )
 from core.config import load_config, save_config, ISP_LABELS
 from core.updater import (
-    check_latest_release, download_update_asset,
+    check_latest_release, check_for_update, download_update_asset,
     UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
 )
 from core.self_update import update_paths
@@ -245,6 +245,8 @@ class MainWindow(ctk.CTk):
             self._last_update_check = 0
         self._skipped_update_version = str(
             initial_cfg.get("skipped_update_version", "") or "").strip()
+        self._update_feed_url = str(
+            initial_cfg.get("update_feed_url", "") or "").strip()
         self._update_checking = False
         self._update_installing = False
         self._update_check_timer_id = None
@@ -800,7 +802,10 @@ class MainWindow(ctk.CTk):
 
         def _run():
             try:
-                result = check_latest_release(APP_VERSION)
+                if self._update_feed_url:
+                    result = check_for_update(APP_VERSION, self._update_feed_url)
+                else:
+                    result = check_latest_release(APP_VERSION)
             except Exception as exc:
                 result = {"ok": False, "error": str(exc)}
             self.after(0, lambda: self._handle_update_result(result, manual))
@@ -816,6 +821,11 @@ class MainWindow(ctk.CTk):
         # 无论成功失败都记录本次尝试时间，避免每次启动都重复请求 GitHub。
         self._last_update_check = int(time.time())
         self._persist_update_state(last_update_check=self._last_update_check)
+        feed_error = str(result.get("feed_error") or "")
+        if feed_error:
+            self._log(f"更新源不可用，已回退 GitHub：{feed_error[:100]}")
+        elif result.get("source") == "mirror":
+            self._log("检查更新：使用阿里云更新源")
         if not result.get("ok"):
             error = str(result.get("error") or "未知错误")
             self._log(f"检查更新失败：{error}")
@@ -1028,8 +1038,13 @@ class MainWindow(ctk.CTk):
 
         def _run():
             try:
+                allowed = None
+                prefix = result.get("allowed_asset_prefix")
+                if result.get("source") == "mirror" and prefix:
+                    allowed = [str(prefix)]
                 download = download_update_asset(
-                    asset_url, payload, expected_sha, progress_cb=_progress)
+                    asset_url, payload, expected_sha, progress_cb=_progress,
+                    allowed_prefixes=allowed)
                 if not download.get("ok"):
                     raise RuntimeError(download.get("error") or "更新包下载失败")
                 shutil.copy2(payload, helper)
@@ -1885,6 +1900,7 @@ class MainWindow(ctk.CTk):
             "auto_check_updates": bool(self.switch_update.get()),
             "last_update_check": self._last_update_check,
             "skipped_update_version": self._skipped_update_version,
+            "update_feed_url": self._update_feed_url,
         })
         return config
 
@@ -1955,6 +1971,8 @@ class MainWindow(ctk.CTk):
             self._last_update_check = 0
         self._skipped_update_version = str(
             cfg.get("skipped_update_version", "") or "").strip()
+        self._update_feed_url = str(
+            cfg.get("update_feed_url", "") or "").strip()
         if self._auto_check_updates:
             self.switch_update.select()
         else:

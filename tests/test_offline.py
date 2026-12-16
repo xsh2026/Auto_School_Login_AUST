@@ -711,6 +711,150 @@ class UpdateDownloadTests(unittest.TestCase):
             self.assertTrue(result["tls_fallback"])
         self.assertEqual([c[1].get("verify") for c in calls], [True, False])
 
+    def test_download_allows_configured_mirror_prefix(self):
+        content = b"mirror-payload"
+        sha = hashlib.sha256(content).hexdigest()
+        url = "https://www.xushuhe.com/aust/releases/v9.9.9/AUST.exe"
+        self._patch_stream_get(self.FakeStreamResponse([content]))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(
+                url, dest, sha, allowed_prefixes=["https://www.xushuhe.com/aust/"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(dest).read_bytes(), content)
+
+    def test_download_rejects_mirror_when_prefix_not_allowed(self):
+        old_get = updater.requests.get
+        calls = []
+        updater.requests.get = lambda *a, **k: calls.append((a, k))
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.download_update_asset(
+            "https://www.xushuhe.com/aust/releases/v9.9.9/AUST.exe",
+            "x.exe", "a" * 64,
+            allowed_prefixes=["https://github.com/xsh2026/Auto_School_Login_AUST/releases/download/"])
+        self.assertFalse(result["ok"])
+        self.assertIn("允许范围", result["error"])
+        self.assertEqual(calls, [])
+
+    def test_download_aborts_on_very_slow_speed(self):
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        self._patch_stream_get(self.FakeStreamResponse([b"x" * 1000]))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(
+                url, dest, "0" * 64,
+                min_speed_bps=10 ** 9, speed_grace_seconds=0)
+            self.assertFalse(result["ok"])
+            self.assertIn("速度过慢", result["error"])
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+
+class UpdateFeedTests(unittest.TestCase):
+    class FakeJsonResponse:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    def _feed_payload(self):
+        return {
+            "schema": 1,
+            "version": "9.9.9",
+            "tag": "v9.9.9",
+            "notes": "mirror notes",
+            "asset_url": "https://www.xushuhe.com/aust/releases/v9.9.9/AUST.exe",
+            "asset_sha256": "b" * 64,
+            "asset_size": 123456,
+            "release_url": "https://www.xushuhe.com/aust/releases/v9.9.9/",
+            "published_at": "2026-12-16T00:00:00Z",
+        }
+
+    def test_feed_detects_new_version_with_same_origin_asset(self):
+        old_get = updater.requests.get
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            return self.FakeJsonResponse(200, self._feed_payload())
+
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.check_update_feed(
+            "https://www.xushuhe.com/aust/latest.json", "2.4.0")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["source"], "mirror")
+        self.assertTrue(result["update_available"])
+        self.assertEqual(result["latest"], "9.9.9")
+        self.assertEqual(result["asset_sha256"], "b" * 64)
+        self.assertEqual(
+            result["allowed_asset_prefix"],
+            "https://www.xushuhe.com/aust/")
+        self.assertEqual(calls[0][0],
+                         "https://www.xushuhe.com/aust/latest.json")
+        self.assertEqual(calls[0][1]["headers"]["Cache-Control"], "no-cache")
+
+    def test_feed_rejects_cross_origin_asset_and_plain_http(self):
+        payload = self._feed_payload()
+        payload["asset_url"] = "https://evil.example/aust/releases/AUST.exe"
+        old_get = updater.requests.get
+        updater.requests.get = lambda *a, **k: self.FakeJsonResponse(200, payload)
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.check_update_feed(
+            "https://www.xushuhe.com/aust/latest.json", "2.4.0")
+        self.assertFalse(result["ok"])
+        self.assertIn("同源", result["error"])
+
+        calls = []
+        updater.requests.get = lambda *a, **k: calls.append((a, k))
+        result = updater.check_update_feed(
+            "http://www.xushuhe.com/aust/latest.json", "2.4.0")
+        self.assertFalse(result["ok"])
+        self.assertIn("HTTPS", result["error"])
+        self.assertEqual(calls, [])
+
+    def test_feed_failure_falls_back_to_github(self):
+        old_feed = updater.check_update_feed
+        old_github = updater.check_latest_release
+        calls = []
+        updater.check_update_feed = lambda *a, **k: (
+            calls.append("feed") or {"ok": False, "error": "feed down"})
+        updater.check_latest_release = lambda *a, **k: (
+            calls.append("github") or {
+                "ok": True, "tag": "v9.9.9", "latest": "9.9.9",
+                "update_available": True, "source": "github",
+                "feed_error": "",
+            })
+        self.addCleanup(
+            lambda: setattr(updater, "check_update_feed", old_feed))
+        self.addCleanup(
+            lambda: setattr(updater, "check_latest_release", old_github))
+        result = updater.check_for_update(
+            "2.4.0", "https://www.xushuhe.com/aust/latest.json")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "github-fallback")
+        self.assertIn("feed down", result["feed_error"])
+        self.assertEqual(calls, ["feed", "github"])
+
+    def test_feed_success_does_not_call_github(self):
+        old_feed = updater.check_update_feed
+        old_github = updater.check_latest_release
+        calls = []
+        updater.check_update_feed = lambda *a, **k: (
+            calls.append("feed") or {"ok": True, "source": "mirror"})
+        updater.check_latest_release = lambda *a, **k: (
+            calls.append("github") or {"ok": False})
+        self.addCleanup(
+            lambda: setattr(updater, "check_update_feed", old_feed))
+        self.addCleanup(
+            lambda: setattr(updater, "check_latest_release", old_github))
+        result = updater.check_for_update(
+            "2.4.0", "https://www.xushuhe.com/aust/latest.json")
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, ["feed"])
+
 
 class SelfUpdateTests(unittest.TestCase):
     class FakeProc:
@@ -893,6 +1037,9 @@ class ConfigTests(unittest.TestCase):
                 self.assertTrue(cfg["auto_check_updates"])
                 self.assertEqual(cfg["last_update_check"], 0)
                 self.assertEqual(cfg["skipped_update_version"], "")
+                self.assertEqual(
+                    cfg["update_feed_url"],
+                    "https://www.xushuhe.com/aust/latest.json")
 
                 with open(path, "w", encoding="utf-8") as handle:
                     json.dump({
@@ -910,6 +1057,7 @@ class ConfigTests(unittest.TestCase):
                         "auto_check_updates": False,
                         "last_update_check": 1700000000,
                         "skipped_update_version": "v2.9.0",
+                        "update_feed_url": "https://example.com/aust/latest.json",
                     }, handle)
                 cfg = config.load_config()
                 self.assertEqual(cfg["silent_retry_minutes"], 180)
@@ -924,6 +1072,9 @@ class ConfigTests(unittest.TestCase):
                 self.assertFalse(cfg["auto_check_updates"])
                 self.assertEqual(cfg["last_update_check"], 1700000000)
                 self.assertEqual(cfg["skipped_update_version"], "v2.9.0")
+                self.assertEqual(
+                    cfg["update_feed_url"],
+                    "https://example.com/aust/latest.json")
                 self.assertEqual(cfg["server"], "10.255.0.19")
 
                 self.assertTrue(config.save_config(cfg))

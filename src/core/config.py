@@ -24,6 +24,7 @@ DEFAULT_CONFIG = {
     "auto_check_updates": True,      # 自动检查 GitHub 新版本（第一阶段只提示/打开下载页）
     "last_update_check": 0,          # 上次检查更新的 Unix 时间戳（秒）
     "skipped_update_version": "",    # 用户选择“跳过此版本”的 tag
+    "update_feed_url": "https://www.xushuhe.com/aust/latest.json",  # 阿里云更新源（失败回退 GitHub）；留空则只用 GitHub
     "silent_retry_minutes": 60,     # 静默模式最长重试时间（分钟），1~180
     "ui_theme": "dark",             # 界面主题：dark（战术 HUD）/ light（暖白 HUD）
 }
@@ -111,6 +112,8 @@ def load_config() -> dict:
                 merged["last_update_check"] = 0
             merged["skipped_update_version"] = str(
                 merged.get("skipped_update_version", "") or "").strip()
+            merged["update_feed_url"] = str(
+                merged.get("update_feed_url", "") or "").strip()
             merged["monitor_start_time"] = _normalize_hhmm(
                 merged.get("monitor_start_time"), "08:00")
             merged["monitor_end_time"] = _normalize_hhmm(

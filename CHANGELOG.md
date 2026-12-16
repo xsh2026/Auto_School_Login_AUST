@@ -2,6 +2,32 @@
 
 本项目版本号定义在 `src/version.py`（`APP_VERSION`），GitHub Release tag 使用 `vX.Y.Z` 格式，两者保持同步。
 
+## [2.4.0] - 2026-12-16
+
+### 新增
+- **阿里云更新源（主源）+ GitHub 兜底**
+  - 默认更新源：`https://www.xushuhe.com/aust/latest.json`
+  - 程序优先读取阿里云更新清单（版本、更新说明、SHA256、下载地址），大文件从阿里云下载
+  - 阿里云超时/404/格式错误时自动回退 GitHub Releases API，不阻断更新
+  - 清单与更新包地址限制为 HTTPS、同源、更新源目录下；更新包强制校验 SHA256
+  - 新增配置项 `update_feed_url`（默认阿里云清单；留空则只用 GitHub）
+- **慢速下载保护**
+  - 下载总超时 20 分钟；开始 60 秒后若平均速度低于 40KB/s，自动中止并提示改用下载页
+  - 仍保留 SHA256 强制校验、下载失败回退手动下载页面
+- **发布工具与部署文档**
+  - 新增 `publish_mirror.py`：生成 `latest.json`、`releases/vX.Y.Z/AUST.exe`、SHA256SUMS、下载页
+  - 新增 `docs/ALIYUN_MIRROR.md`：Next.js `public/aust/` 部署、上传顺序、验证与回滚说明
+
+### 验证
+- 单元测试：`57 passed, 10 subtests passed`
+- 新增阿里云清单解析/同源限制/HTTPS 限制/GitHub 回退、镜像下载前缀、低速中止等测试
+- 本地 mock 更新源验证了完整 UI 链路：拉清单 → 新版本提示 → 镜像下载 → SHA256 → 准备 helper
+- 此前已验证过的 helper 替换/回滚/重启/清理逻辑保持不变
+
+### 升级说明
+- v2.3.1 及更早版本第一次升级到 v2.4.0 仍需通过 GitHub 或手动/镜像下载一次；从 v2.4.0 起默认使用阿里云更新源
+- 部署阿里云更新源后，确认 `https://www.xushuhe.com/aust/latest.json` 可访问
+
 ## [2.3.1] - 2026-12-16
 
 ### 新增

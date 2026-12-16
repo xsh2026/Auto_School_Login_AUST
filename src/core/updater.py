@@ -8,7 +8,9 @@ GitHub Releases 版本检查与更新包下载。
 import hashlib
 import os
 import re
+import time
 import warnings
+from urllib.parse import urlsplit
 
 import requests
 
@@ -20,6 +22,9 @@ RELEASE_ASSET_NAME = "AUST.exe"
 UPDATE_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 REPO_PREFIX = f"https://github.com/{GITHUB_REPO}/"
 MAX_UPDATE_ASSET_BYTES = 256 * 1024 * 1024
+DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 20 * 60
+DOWNLOAD_MIN_SPEED_BPS = 40 * 1024
+DOWNLOAD_SPEED_GRACE_SECONDS = 60
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -150,12 +155,156 @@ def check_latest_release(current_version, timeout=8, api_url=RELEASES_LATEST_API
         "asset_size": asset_size,
         "published_at": str(data.get("published_at") or ""),
         "tls_fallback": tls_fallback,
+        "source": "github",
     }
+
+
+def _is_local_http(url):
+    try:
+        parts = urlsplit(str(url or ""))
+        return parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")
+    except Exception:
+        return False
+
+
+def check_update_feed(feed_url, current_version, timeout=8):
+    """Fetch the self-hosted update manifest (e.g. Aliyun ECS).
+
+    The manifest is trusted only over HTTPS (localhost HTTP is allowed for
+    local testing). Asset and release URLs must stay under the feed's directory
+    on the same origin; the asset is always SHA256-verified before use.
+    """
+    feed_url = str(feed_url or "").strip()
+    if not feed_url:
+        return {"ok": False, "error": "未配置更新源", "source": "mirror"}
+    parts = urlsplit(feed_url)
+    if not (parts.scheme == "https" or _is_local_http(feed_url)):
+        return {"ok": False, "error": "更新源必须使用 HTTPS", "source": "mirror"}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": f"AUST-School-Login-Updater/{current_version}",
+        "Cache-Control": "no-cache",
+    }
+    try:
+        response = requests.get(feed_url, headers=headers, timeout=timeout)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"更新源请求失败: {exc}",
+            "source": "mirror",
+        }
+    status = getattr(response, "status_code", 0)
+    if status != 200:
+        return {
+            "ok": False,
+            "error": f"更新源返回 HTTP {status}",
+            "source": "mirror",
+        }
+    try:
+        data = response.json()
+    except Exception:
+        return {"ok": False, "error": "更新源返回内容无法解析", "source": "mirror"}
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "更新源返回格式异常", "source": "mirror"}
+
+    raw_version = str(data.get("version") or "").strip()
+    tag = str(data.get("tag") or "").strip()
+    if not raw_version and tag:
+        raw_version = tag[1:] if tag[:1] in ("v", "V") else tag
+    latest = raw_version[1:] if raw_version[:1] in ("v", "V") else raw_version
+    if not latest or parse_version(latest) is None:
+        return {"ok": False, "error": "更新源版本号无法识别", "source": "mirror"}
+    if parse_version(current_version) is None:
+        return {
+            "ok": False,
+            "error": f"当前版本号无法识别: {current_version}",
+            "source": "mirror",
+        }
+    if not tag:
+        tag = f"v{latest}"
+
+    asset_url = str(data.get("asset_url") or "").strip()
+    asset_sha = normalize_sha256(data.get("asset_sha256") or data.get("sha256"))
+    if not asset_url or not asset_sha:
+        return {
+            "ok": False,
+            "error": "更新源缺少下载地址或 SHA256",
+            "source": "mirror",
+        }
+    feed_parts = urlsplit(feed_url)
+    asset_parts = urlsplit(asset_url)
+    asset_scheme_ok = asset_parts.scheme == "https" or _is_local_http(asset_url)
+    if not asset_scheme_ok:
+        return {
+            "ok": False,
+            "error": "更新包地址必须使用 HTTPS",
+            "source": "mirror",
+        }
+    base_dir = feed_parts.path.rsplit("/", 1)[0] + "/"
+    if (asset_parts.scheme != feed_parts.scheme
+            or asset_parts.netloc != feed_parts.netloc
+            or not asset_parts.path.startswith(base_dir)):
+        return {
+            "ok": False,
+            "error": "更新包地址必须与更新源同源且在更新源目录下",
+            "source": "mirror",
+        }
+    allowed_prefix = f"{asset_parts.scheme}://{asset_parts.netloc}{base_dir}"
+
+    release_url = str(data.get("release_url") or "").strip()
+    rel_parts = urlsplit(release_url) if release_url else None
+    if not (rel_parts and rel_parts.scheme == asset_parts.scheme
+            and rel_parts.netloc == asset_parts.netloc
+            and rel_parts.path.startswith(base_dir)):
+        release_url = asset_url
+
+    raw_size = data.get("asset_size")
+    asset_size = raw_size if isinstance(raw_size, int) and raw_size > 0 else 0
+    return {
+        "ok": True,
+        "current": str(current_version),
+        "latest": latest,
+        "tag": tag,
+        "update_available": is_newer_version(latest, current_version),
+        "release_url": release_url,
+        "release_notes": str(data.get("notes") or data.get("body") or ""),
+        "asset_url": asset_url,
+        "asset_sha256": asset_sha,
+        "asset_size": asset_size,
+        "published_at": str(data.get("published_at") or ""),
+        "tls_fallback": False,
+        "source": "mirror",
+        "feed_url": feed_url,
+        "allowed_asset_prefix": allowed_prefix,
+    }
+
+
+def check_for_update(current_version, feed_url="", timeout=8):
+    """Check self-hosted feed first, falling back to GitHub Releases."""
+    feed_error = ""
+    if str(feed_url or "").strip():
+        mirror = check_update_feed(feed_url, current_version, timeout=timeout)
+        if mirror.get("ok"):
+            return mirror
+        feed_error = str(mirror.get("error") or "更新源不可用")
+    result = check_latest_release(current_version, timeout=timeout)
+    if result.get("ok"):
+        result["source"] = "github-fallback" if feed_error else "github"
+        result["feed_error"] = feed_error
+    else:
+        result["source"] = "github"
+        result["feed_error"] = feed_error
+        if feed_error:
+            result["error"] = f"{result.get('error', '检查失败')}；更新源：{feed_error}"
+    return result
 
 
 def download_update_asset(asset_url, dest_path, expected_sha256, timeout=60,
                           progress_cb=None, chunk_size=64 * 1024,
-                          allow_tls_fallback=True):
+                          allow_tls_fallback=True, allowed_prefixes=None,
+                          total_timeout=DOWNLOAD_TOTAL_TIMEOUT_SECONDS,
+                          min_speed_bps=DOWNLOAD_MIN_SPEED_BPS,
+                          speed_grace_seconds=DOWNLOAD_SPEED_GRACE_SECONDS):
     """Download a release asset to dest_path and verify its SHA256.
 
     The download URL must point at this repository's GitHub Release assets and
@@ -170,7 +319,12 @@ def download_update_asset(asset_url, dest_path, expected_sha256, timeout=60,
     if not expected:
         return {"ok": False, "error": "缺少有效的 SHA256 校验值，无法自动更新"}
     url = str(asset_url or "")
-    if not url.startswith(REPO_PREFIX + "releases/download/"):
+    if allowed_prefixes is None:
+        allowed_prefixes = (REPO_PREFIX + "releases/download/",)
+    elif isinstance(allowed_prefixes, str):
+        allowed_prefixes = (allowed_prefixes,)
+    url_scheme_ok = url.startswith("https://") or _is_local_http(url)
+    if not url_scheme_ok or not any(url.startswith(p) for p in allowed_prefixes):
         return {"ok": False, "error": "更新包下载地址不在允许范围"}
 
     dest_path = os.path.abspath(dest_path)
@@ -188,6 +342,7 @@ def download_update_asset(asset_url, dest_path, expected_sha256, timeout=60,
     }
     response = None
     tls_fallback = False
+    started = time.monotonic()
     try:
         try:
             response = requests.get(
@@ -227,6 +382,16 @@ def download_update_asset(asset_url, dest_path, expected_sha256, timeout=60,
                         progress_cb(size, total)
                     except Exception:
                         pass
+                elapsed = max(0.001, time.monotonic() - started)
+                if total_timeout and elapsed > float(total_timeout):
+                    raise TimeoutError(
+                        f"下载超时（超过 {int(float(total_timeout))} 秒），已中止自动更新")
+                if (min_speed_bps and speed_grace_seconds is not None
+                        and elapsed >= float(speed_grace_seconds)
+                        and (size / elapsed) < float(min_speed_bps)):
+                    raise TimeoutError(
+                        f"下载速度过慢（约 {size / elapsed / 1024:.1f} KB/s），"
+                        "已中止自动更新")
 
         actual = digest.hexdigest()
         if actual != expected:
