@@ -668,6 +668,17 @@ class MainWindow(ctk.CTk):
         if self._startup_started:
             return
         self._startup_started = True
+        self._log(f"当前版本：v{APP_VERSION}")
+        if getattr(sys, "frozen", False):
+            try:
+                backup = sys.executable + ".bak"
+                if os.path.exists(backup):
+                    self._log(
+                        f"检测到旧版本备份 {os.path.basename(backup)}；"
+                        f"如需回滚，请退出程序后将其改回 "
+                        f"{os.path.basename(sys.executable)}")
+            except Exception:
+                pass
         self._check_network_once()
         self._schedule_auto_update_check(3000)
 
