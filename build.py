@@ -36,6 +36,24 @@ def clean():
             print(f"已清理: {f}")
 
 
+def clean_pycache():
+    """清理项目内 __pycache__，避免旧 .pyc 被 --add-data=src 一起打进 exe。"""
+    removed = 0
+    for root, dirs, _files in os.walk(SCRIPT_DIR):
+        dirs[:] = [
+            name for name in dirs
+            if name not in (".git", "dist", "build", "node_modules", ".venv", "venv")
+        ]
+        for name in list(dirs):
+            if name == "__pycache__":
+                path = os.path.join(root, name)
+                shutil.rmtree(path, ignore_errors=True)
+                dirs.remove(name)
+                removed += 1
+    if removed:
+        print(f"已清理 __pycache__: {removed} 个")
+
+
 def build():
     """打包当前平台"""
     # 确保 PyInstaller 已安装
@@ -47,6 +65,7 @@ def build():
 
     system = platform.system()
     sep = ";" if system == "Windows" else ":"
+    clean_pycache()
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
@@ -54,6 +73,22 @@ def build():
         "--onefile",
         "--windowed",                          # 不显示控制台（三平台通用）
         f"--add-data=src{sep}src",             # 将 src 目录打包进 exe
+        # 运行时通过 --add-data 从 src 源码加载 core/ui 模块，PyInstaller 的
+        # 静态分析不会自动跟踪它们；显式声明后，新增的 stdlib 依赖（例如
+        # 2.6.1 的 uuid）才会被打进 PYZ，避免打包后启动报 No module named。
+        f"--paths={os.path.join(SCRIPT_DIR, 'src')}",
+        "--hidden-import=version",
+        "--hidden-import=core.config",
+        "--hidden-import=core.login",
+        "--hidden-import=core.updater",
+        "--hidden-import=core.self_update",
+        "--hidden-import=core.diagnostics",
+        "--hidden-import=ui.main_window",
+        "--hidden-import=ui.hud_splash",
+        "--hidden-import=ui.hud_widgets",
+        "--hidden-import=ui.fx_pacing",
+        "--hidden-import=ui.window_utils",
+        "--hidden-import=uuid",
         "--hidden-import=customtkinter",
         "--hidden-import=requests",
         "--hidden-import=PIL",

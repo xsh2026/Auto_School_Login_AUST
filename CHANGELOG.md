@@ -2,6 +2,22 @@
 
 本项目版本号定义在 `src/version.py`（`APP_VERSION`），GitHub Release tag 使用 `vX.Y.Z` 格式，两者保持同步。
 
+## [2.6.2] - 2026-12-16
+
+### 修复
+- **修复 v2.6.1 打包版启动报 `缺少内置依赖: No module named 'uuid'`**
+  - 原因：`core/login.py` 运行时会从打包的 `src` 源码加载，新增的 `import uuid` 未被 PyInstaller 静态分析到，未进入 PYZ
+  - `build.py` 增加 `--paths=src`，并显式加入 `core.* / ui.* / version / uuid` 的 hidden imports；后续运行时模块的新依赖也会被收集
+  - 打包前清理 `__pycache__`，避免旧 `.pyc` 被 `--add-data=src` 一起带入
+  - 打包版缺少依赖时错误提示改为“请下载最新版程序”，不再提示 `pip install`
+- 保留 v2.6.1 的学生联通 PC 终端参数与真实本机 MAC 逻辑；`uuid` 仅作为 MAC 获取的最终回退
+- 新增打包后启动冒烟验证（临时 config，确认主窗口正常打开、无错误弹窗）
+
+### 验证
+- 单元测试：`85 passed, 10 subtests passed`
+- 打包后在本机以临时目录启动 exe：主窗口正常打开，无错误弹窗
+- 学生联通账号已在本机实测登录成功（返回 `@unicom`，外网可用），测试后已恢复原电信会话
+
 ## [2.6.1] - 2026-12-16
 
 ### 修复

@@ -220,7 +220,13 @@ def _run_gui(start_minimized: bool = False):
         app = MainWindow(start_minimized=start_minimized)
         app.mainloop()
     except ImportError as e:
-        _show_error(f"缺少依赖: {e}\n\n请运行: pip install customtkinter requests Pillow")
+        if getattr(sys, "frozen", False):
+            _show_error(
+                f"缺少内置依赖: {e}\n\n"
+                "请下载最新版程序；如果问题持续，请把此错误发给维护者。")
+        else:
+            _show_error(
+                f"缺少依赖: {e}\n\n请运行: pip install customtkinter requests Pillow")
     except Exception as e:
         _show_error(f"程序启动失败:\n{e}\n\n{traceback.format_exc()}")
     finally:
