@@ -200,6 +200,7 @@ class MainWindow(ctk.CTk):
         self._background_monitor = bool(initial_cfg.get("background_monitor", False))
         self._monitor_timer_id = None
         self._monitor_checking = False
+        self._interval_apply_timer_id = None
         self._monitor_epoch = 0
         self._monitor_paused = False
         self._monitor_suspended = False
@@ -216,6 +217,11 @@ class MainWindow(ctk.CTk):
         self._monitor_seen_online = False
         self._monitor_pause_reason = "手动注销"
         self._minimize_on_close = bool(initial_cfg.get("minimize_on_close", False))
+        try:
+            self._monitor_interval_seconds = max(
+                5, min(3600, int(initial_cfg.get("monitor_interval_seconds", 30))))
+        except (TypeError, ValueError):
+            self._monitor_interval_seconds = 30
         self._tray_icon = None
         self._tray_thread = None
         self._hidden_to_tray = False
@@ -306,7 +312,12 @@ class MainWindow(ctk.CTk):
                 self.iconify()
             except Exception:
                 pass
-        self.after(100, self._start_hud_fx)
+        try:
+            visible = self.state() == "normal"
+        except Exception:
+            visible = False
+        if visible:
+            self.after(100, self._start_hud_fx)
         self.after(360, self._begin_network_checks)
 
     def _on_window_close(self):
@@ -463,6 +474,7 @@ class MainWindow(ctk.CTk):
         if not self._ensure_tray_icon():
             return False
         self._hidden_to_tray = True
+        self._pause_hud_fx()
         try:
             self.withdraw()
         except Exception:
@@ -493,6 +505,7 @@ class MainWindow(ctk.CTk):
             self.focus_force()
         except Exception:
             pass
+        self._start_hud_fx()
 
     def _exit_from_tray(self):
         if self._quitting:
@@ -528,6 +541,7 @@ class MainWindow(ctk.CTk):
         """标题栏最小化也会被隐藏到托盘，而不是留在任务栏。"""
         if event.widget is not self or self._quitting:
             return
+        self._pause_hud_fx()
         if self._hidden_to_tray:
             try:
                 if self.state() == "withdrawn":
@@ -544,6 +558,7 @@ class MainWindow(ctk.CTk):
     def _on_window_map(self, event):
         if event.widget is self:
             self._hidden_to_tray = False
+            self._start_hud_fx()
 
     def _check_minimized_to_tray(self):
         if self._quitting or self._hidden_to_tray:
@@ -555,12 +570,28 @@ class MainWindow(ctk.CTk):
             pass
 
     def _start_hud_fx(self):
+        if self._quitting or self._hidden_to_tray:
+            return
+        try:
+            if self.state() in ("withdrawn", "iconic"):
+                return
+        except Exception:
+            pass
         if self._fx_timer_id is not None:
             return
         self._fx_phase = 0.0
         self._fx_last_time = time.perf_counter()
         self._fx_blink_state = None
         self._animate_hud_fx()
+
+    def _pause_hud_fx(self):
+        timer = self._fx_timer_id
+        self._fx_timer_id = None
+        if timer:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
 
     def _animate_hud_fx(self):
         self._fx_timer_id = None
@@ -626,6 +657,12 @@ class MainWindow(ctk.CTk):
             except Exception:
                 pass
             self._monitor_timer_id = None
+        if self._interval_apply_timer_id:
+            try:
+                self.after_cancel(self._interval_apply_timer_id)
+            except Exception:
+                pass
+            self._interval_apply_timer_id = None
         if self._hud is not None:
             try:
                 self._hud.destroy()
@@ -1079,15 +1116,30 @@ class MainWindow(ctk.CTk):
         self.lbl_silent_hint.grid(row=6, column=0, columnspan=2, sticky="w",
                                   padx=14, pady=(2, 2))
 
+        monitor_row = ctk.CTkFrame(form, fg_color=_PALETTE["surface_2"])
+        monitor_row.grid(row=7, column=0, columnspan=2, sticky="w",
+                         padx=14, pady=(6, 2))
         self.switch_monitor = ctk.CTkSwitch(
-            form, text="后台持续监测（断线自动登录）",
+            monitor_row, text="后台持续监测（断线自动登录）",
             command=self._on_monitor_changed, **switch_style)
-        self.switch_monitor.grid(row=7, column=0, columnspan=2, sticky="w",
-                                 padx=14, pady=(6, 2))
+        self.switch_monitor.pack(side="left")
+        ctk.CTkLabel(
+            monitor_row, text="检测间隔", font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"]).pack(side="left", padx=(16, 4))
+        self.entry_interval = ctk.CTkEntry(
+            monitor_row, width=62, justify="center",
+            **{**field_style, "height": 30})
+        self.entry_interval.pack(side="left")
+        self.entry_interval.bind("<KeyRelease>", self._on_interval_changed)
+        self.entry_interval.bind("<Return>", self._on_interval_commit)
+        self.entry_interval.bind("<FocusOut>", self._on_interval_commit)
+        ctk.CTkLabel(
+            monitor_row, text="秒（5–3600）", font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["faint"]).pack(side="left", padx=(4, 0))
 
         self.lbl_monitor_hint = ctk.CTkLabel(
             form,
-            text="每 30 秒检测一次；断线自动登录，幽灵会话自动重连；手动注销后暂停自动重连",
+            text="定时检测网络；断线自动登录，幽灵会话自动重连；手动注销后暂停自动重连",
             text_color=_PALETTE["faint"], font=ctk.CTkFont(size=10),
             anchor="w", justify="left", wraplength=480)
         self.lbl_monitor_hint.grid(row=8, column=0, columnspan=2, sticky="w",
@@ -1301,6 +1353,10 @@ class MainWindow(ctk.CTk):
     def _collect_config(self) -> dict:
         """从 UI 控件读取当前配置，返回 dict"""
         label_to_key = {v: k for k, v in ISP_LABELS.items()}
+        try:
+            interval = max(5, min(3600, int(self.entry_interval.get().strip())))
+        except (TypeError, ValueError):
+            interval = self._monitor_interval_seconds
         config = load_config()
         config.update({
             "username": self.entry_user.get().strip(),
@@ -1315,6 +1371,7 @@ class MainWindow(ctk.CTk):
             "monitor_end_time": self.combo_end.get(),
             "monitor_manual_logout_guard": bool(self.switch_guard.get()),
             "minimize_on_close": bool(self.switch_close.get()),
+            "monitor_interval_seconds": interval,
         })
         return config
 
@@ -1370,6 +1427,13 @@ class MainWindow(ctk.CTk):
             self.switch_close.select()
         else:
             self.switch_close.deselect()
+        try:
+            self._monitor_interval_seconds = max(
+                5, min(3600, int(cfg.get("monitor_interval_seconds", 30))))
+        except (TypeError, ValueError):
+            self._monitor_interval_seconds = 30
+        self.entry_interval.delete(0, "end")
+        self.entry_interval.insert(0, str(self._monitor_interval_seconds))
         self._monitor_window_was_open = self._monitor_window_is_open()
         self._update_monitor_indicator()
 
@@ -1474,11 +1538,11 @@ class MainWindow(ctk.CTk):
     def _monitor_next_wake_ms(self):
         """时段外：下一次检查时间。最长 60 秒，避免时钟调整导致长时间不醒。"""
         if not self._monitor_schedule_enabled:
-            return _MONITOR_INTERVAL_MS
+            return max(1000, self._monitor_interval_seconds * 1000)
         start = self._hhmm_minutes(self._monitor_start_time)
         end = self._hhmm_minutes(self._monitor_end_time)
         if start is None or end is None or start == end:
-            return _MONITOR_INTERVAL_MS
+            return max(1000, self._monitor_interval_seconds * 1000)
         now = datetime.datetime.now()
         target = now.replace(hour=start // 60, minute=start % 60,
                              second=0, microsecond=0)
@@ -1511,11 +1575,81 @@ class MainWindow(ctk.CTk):
         idle = _user_idle_seconds()
         return idle is not None and idle <= _MONITOR_MANUAL_GUARD_SECONDS
 
+    def _interval_text(self):
+        seconds = self._monitor_interval_seconds
+        if seconds >= 60 and seconds % 60 == 0:
+            return f"{seconds // 60} 分钟"
+        return f"{seconds} 秒"
+
+    def _apply_interval(self, value):
+        value = max(5, min(3600, int(value)))
+        if value == self._monitor_interval_seconds:
+            self._update_monitor_indicator()
+            return
+        self._monitor_interval_seconds = value
+        self._cancel_monitor_timer()
+        if self._monitor_is_active():
+            if self._busy or self._network_probe_active or self._monitor_checking:
+                self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
+            else:
+                self._schedule_monitor(value * 1000)
+        self._update_monitor_indicator()
+        self._log(f"后台监测：检测间隔已设为 {self._interval_text()}（{value} 秒）")
+        self._schedule_auto_save()
+
+    def _apply_interval_from_entry(self):
+        self._interval_apply_timer_id = None
+        raw = self.entry_interval.get().strip()
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return
+        if 5 <= value <= 3600 and value != self._monitor_interval_seconds:
+            self._apply_interval(value)
+
+    def _on_interval_changed(self, event=None):
+        if self._interval_apply_timer_id:
+            try:
+                self.after_cancel(self._interval_apply_timer_id)
+            except Exception:
+                pass
+        try:
+            self._interval_apply_timer_id = self.after(
+                450, self._apply_interval_from_entry)
+        except Exception:
+            self._interval_apply_timer_id = None
+
+    def _on_interval_commit(self, event=None):
+        if self._interval_apply_timer_id:
+            try:
+                self.after_cancel(self._interval_apply_timer_id)
+            except Exception:
+                pass
+            self._interval_apply_timer_id = None
+        raw = self.entry_interval.get().strip()
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = None
+        if value is None or not 5 <= value <= 3600:
+            self.entry_interval.delete(0, "end")
+            self.entry_interval.insert(0, str(self._monitor_interval_seconds))
+            self._log(
+                f"后台监测：检测间隔需为 5–3600 秒，"
+                f"已恢复为 {self._monitor_interval_seconds} 秒")
+            return
+        self.entry_interval.delete(0, "end")
+        self.entry_interval.insert(0, str(value))
+        if value != self._monitor_interval_seconds:
+            self._apply_interval(value)
+
     def _monitor_delay_ms(self):
+        base = max(1000, int(self._monitor_interval_seconds * 1000))
         if self._monitor_failures <= 0:
-            return _MONITOR_INTERVAL_MS
+            return base
         exponent = min(self._monitor_failures - 1, 4)
-        return min(_MONITOR_RETRY_MAX_MS, _MONITOR_INTERVAL_MS * (2 ** exponent))
+        max_delay = max(_MONITOR_RETRY_MAX_MS, base)
+        return min(max_delay, base * (2 ** exponent))
 
     def _update_monitor_indicator(self):
         """更新活动条空闲文案与配置页提示，不主动发起检测。"""
@@ -1548,7 +1682,8 @@ class MainWindow(ctk.CTk):
                     hint = (f"当前不在监测时段（{window}），程序仍在后台运行，"
                             "不自动检测；到点自动恢复")
             else:
-                hint = "每 30 秒检测一次；断线自动登录，幽灵会话自动重连；手动注销后暂停自动重连"
+                hint = (f"每 {self._interval_text()}检测一次；断线自动登录，"
+                        "幽灵会话自动重连；手动注销后暂停自动重连")
             try:
                 self.lbl_monitor_hint.configure(text=hint)
             except Exception:
@@ -1652,10 +1787,11 @@ class MainWindow(ctk.CTk):
                 window_note = f"；监测时段 {self._monitor_window_text()}"
                 if not self._monitor_window_is_open():
                     window_note += "，当前不在时段内，程序将在后台等待"
-            self._log("后台持续监测已开启（每 30 秒检测一次"
+            self._log(f"后台持续监测已开启（每 {self._interval_text()}检测一次"
                       f"{window_note}；手动注销后暂停自动重连）")
             self._schedule_monitor(
-                _MONITOR_INTERVAL_MS if self._diag_mode else _MONITOR_FAST_MS)
+                max(1000, self._monitor_interval_seconds * 1000)
+                if self._diag_mode else _MONITOR_FAST_MS)
         else:
             self._cancel_monitor_timer()
             self._monitor_paused = False
@@ -1693,7 +1829,7 @@ class MainWindow(ctk.CTk):
             self._schedule_monitor()
             return
         if self._diag_mode:
-            self._schedule_monitor(_MONITOR_INTERVAL_MS)
+            self._schedule_monitor(max(1000, self._monitor_interval_seconds * 1000))
             return
         if (self._busy or self._network_probe_active or self._monitor_checking
                 or self._pending_login or self._auto_retry_timer_id):
