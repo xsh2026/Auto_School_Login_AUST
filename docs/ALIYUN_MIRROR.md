@@ -43,7 +43,12 @@ dist/mirror/aust/
 
 1. **先上传 `releases/vX.Y.Z/` 下的 exe、SHA256SUMS、index.html**；
 2. 最后再替换 `latest.json`，避免用户拿到还没上传完的更新包地址；
-3. 如果站点使用 `next start`，放入项目 `public/aust/` 后通常刷新即可访问；
+3. **Next.js 会缓存 public 文件列表**：新增 `public/aust/` 后必须重启站点进程，否则新文件会返回 404。  
+   例如本站使用 PM2 运行 `mistdew`，上传完成后执行：
+   ```powershell
+   pm2 restart mistdew
+   ```
+   等待几秒后验证 URL。之后每次发布新版本目录同样需要重启（或在部署流程中重启）；
    如果使用 standalone/静态导出/容器，请确认对应运行目录下的 `public/aust/`；
 4. 不需要重启程序；`latest.json` 不要设置长缓存（建议 `Cache-Control: no-cache` 或很短）。
 5. 证书已由站点现有 ZeroSSL 覆盖 `www.xushuhe.com`，无需额外配置。
