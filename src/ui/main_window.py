@@ -1749,7 +1749,7 @@ class MainWindow(ctk.CTk):
         wrap.pack(fill="both", expand=True, padx=16, pady=(12, 10))
 
         head = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
-        head.pack(fill="x", pady=(0, 4))
+        head.pack(fill="x", pady=(0, 8))
         title_col = ctk.CTkFrame(head, fg_color=_PALETTE["surface"])
         title_col.pack(side="left")
         ctk.CTkLabel(
@@ -1775,13 +1775,6 @@ class MainWindow(ctk.CTk):
             command=self._on_netdiag_run)
         self.btn_netdiag_run.pack(side="right")
         self.btn_netdiag_copy.configure(state="disabled")
-
-        ctk.CTkLabel(
-            wrap,
-            text="只读检测：不修改网络配置、不发送登录请求；账号类结论来自门户最近一次登录返回。",
-            anchor="w", justify="left", wraplength=520,
-            font=ctk.CTkFont(size=10),
-            text_color=_PALETTE["faint"]).pack(fill="x", pady=(0, 7))
 
         summary_card = ctk.CTkFrame(
             wrap, fg_color=_PALETTE["surface_2"], corner_radius=2,
