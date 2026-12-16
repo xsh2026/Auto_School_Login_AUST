@@ -7,6 +7,7 @@ full-window redraw, so it does not reintroduce the layered-window flicker.
 """
 
 import math
+import time
 import tkinter as tk
 
 
@@ -72,6 +73,7 @@ class HudButton(tk.Canvas):
         self._hover_t = 0.0
         self._hover_target = 0.0
         self._hover_id = None
+        self._hover_last = None
         self._pressed = False
         self._focused = False
         super().__init__(
@@ -223,17 +225,26 @@ class HudButton(tk.Canvas):
     # ------------------------------------------------------------------ #
     def _kick_hover(self):
         if self._hover_id is None:
+            self._hover_last = time.perf_counter()
             self._hover_step()
 
     def _hover_step(self):
         self._hover_id = None
         if not self.winfo_exists():
             return
+        now = time.perf_counter()
+        last = self._hover_last if self._hover_last is not None else now
+        self._hover_last = now
+        dt = max(0.0, min(0.05, now - last))
+        if dt <= 0:
+            dt = 0.008
         target = self._hover_target
         if abs(target - self._hover_t) <= 0.02:
             self._hover_t = target
         else:
-            step = 0.18 if target > self._hover_t else -0.18
+            step = max(0.02, min(1.0, dt * 14.0))
+            if target < self._hover_t:
+                step = -step
             self._hover_t = max(0.0, min(1.0, self._hover_t + step))
         self._draw()
         if self._hover_t != target:
@@ -391,6 +402,10 @@ class HudPulse(tk.Canvas):
         super().__init__(
             master, width=size, height=size, highlightthickness=0, bd=0,
             bg=colors(bg_key), **kwargs)
+        initial = self._resolved()
+        self._halo_id = self.create_oval(
+            0, 0, 0, 0, fill="", outline=initial, width=1)
+        self._core_id = self.create_oval(0, 0, 0, 0, fill=initial, outline="")
         self._draw()
 
     def set_color(self, color):
@@ -418,17 +433,21 @@ class HudPulse(tk.Canvas):
         return color
 
     def _draw(self):
-        self.delete("all")
         color = self._resolved()
         size = self._size
         cx = cy = size / 2.0
         # pulsing halo ring + solid centre
         t = 0.5 + 0.5 * math.sin(self._phase)
         radius = 3.0 + (size / 2.0 - 4.0) * t
-        self.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
-                         fill="", outline=color, width=1)
-        self.create_oval(cx - 2.4, cy - 2.4, cx + 2.4, cy + 2.4,
-                         fill=color, outline="")
+        try:
+            self.coords(self._halo_id, cx - radius, cy - radius,
+                        cx + radius, cy + radius)
+            self.itemconfigure(self._halo_id, outline=color)
+            self.coords(self._core_id, cx - 2.4, cy - 2.4,
+                        cx + 2.4, cy + 2.4)
+            self.itemconfigure(self._core_id, fill=color)
+        except Exception:
+            pass
 
     def destroy(self):
         try:
@@ -446,6 +465,10 @@ class HudActivityBar(tk.Canvas):
         self._active = False
         self._elapsed = 0.0
         self._idle_text = "STANDBY"
+        self._built_size = None
+        self._left_text_id = None
+        self._wait_text_id = None
+        self._segment_ids = []
         super().__init__(
             master, height=height, highlightthickness=0, bd=0,
             bg=colors(bg_key), **kwargs)
@@ -489,7 +512,6 @@ class HudActivityBar(tk.Canvas):
             return
         if width < 20 or height < 8:
             return
-        self.delete("all")
 
         label = self._colors("metal")
         faint = self._colors("faint")
@@ -497,16 +519,31 @@ class HudActivityBar(tk.Canvas):
         track = self._colors("line")
         amber = self._colors("metal")
 
-        self.create_text(0, 0, text="// LINK ACTIVITY", anchor="nw",
-                         fill=label, font=("Consolas", 7))
+        size = (width, height)
+        if self._built_size != size:
+            self.delete("all")
+            self._left_text_id = self.create_text(
+                0, 0, text="// LINK ACTIVITY", anchor="nw",
+                fill=label, font=("Consolas", 7))
+            self._wait_text_id = self.create_text(
+                width, 0, text="", anchor="ne",
+                fill=faint, font=("Consolas", 7))
+            self._segment_ids = [
+                self.create_rectangle(0, 0, 0, 0, fill=track, outline="")
+                for _ in range(28)
+            ]
+            self._built_size = size
+        else:
+            self.itemconfigure(self._left_text_id, fill=label)
+            self.coords(self._wait_text_id, width, 0)
         if self._active:
             wait_text = f"WAIT {self._elapsed:4.1f}s"
             wait_color = accent
         else:
             wait_text = self._idle_text
             wait_color = faint if wait_text == "STANDBY" else label
-        self.create_text(width, 0, text=wait_text, anchor="ne",
-                         fill=wait_color, font=("Consolas", 7))
+        self.itemconfigure(
+            self._wait_text_id, text=wait_text, fill=wait_color)
 
         segments = 28
         gap = 3
@@ -527,4 +564,7 @@ class HudActivityBar(tk.Canvas):
                     color = track
             else:
                 color = track
-            self.create_rectangle(sx0, y0, sx1, y1, fill=color, outline="")
+            segment_id = self._segment_ids[index] if index < len(self._segment_ids) else None
+            if segment_id is not None:
+                self.coords(segment_id, sx0, y0, sx1, y1)
+                self.itemconfigure(segment_id, fill=color)

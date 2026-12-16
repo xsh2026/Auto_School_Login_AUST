@@ -31,6 +31,7 @@ from core.self_update import update_paths
 from version import APP_VERSION
 from ui.hud_splash import HudSplash
 from ui.hud_widgets import HudActivityBar, HudButton, HudPulse
+from ui.fx_pacing import TimerResolution, target_fps_for_display
 from ui.window_utils import center_window_native
 
 
@@ -213,6 +214,8 @@ class MainWindow(ctk.CTk):
         self._fx_phase = 0.0
         self._fx_last_time = None
         self._fx_blink_state = None
+        self._fx_target_fps = target_fps_for_display()
+        self._fx_timer_res = TimerResolution()
         self._pulse_widgets = []
         self._activity_bar = None
         self._network_probe_active = False
@@ -632,6 +635,8 @@ class MainWindow(ctk.CTk):
             pass
         if self._fx_timer_id is not None:
             return
+        if self._fx_target_fps > 65:
+            self._fx_timer_res.acquire()
         self._fx_phase = 0.0
         self._fx_last_time = time.perf_counter()
         self._fx_blink_state = None
@@ -640,6 +645,7 @@ class MainWindow(ctk.CTk):
     def _pause_hud_fx(self):
         timer = self._fx_timer_id
         self._fx_timer_id = None
+        self._fx_timer_res.release()
         if timer:
             try:
                 self.after_cancel(timer)
@@ -648,6 +654,7 @@ class MainWindow(ctk.CTk):
 
     def _animate_hud_fx(self):
         self._fx_timer_id = None
+        frame_start = time.perf_counter()
         now = time.perf_counter()
         dt = 0.0156 if self._fx_last_time is None else max(
             0.0, min(0.12, now - self._fx_last_time))
@@ -680,7 +687,15 @@ class MainWindow(ctk.CTk):
         except Exception:
             pass
         if self.winfo_exists():
-            self._fx_timer_id = self.after(8, self._animate_hud_fx)
+            target = max(1, int(self._fx_target_fps or 60))
+            budget = 1.0 / target
+            elapsed = time.perf_counter() - frame_start
+            delay_ms = int(round((budget - elapsed) * 1000))
+            if delay_ms < 1:
+                delay_ms = 1
+            self._fx_timer_id = self.after(delay_ms, self._animate_hud_fx)
+        else:
+            self._fx_timer_res.release()
 
     def _begin_network_checks(self):
         if self._startup_started:
@@ -1147,6 +1162,10 @@ class MainWindow(ctk.CTk):
     def destroy(self):
         """窗口关闭时清理"""
         self._quitting = True
+        try:
+            self._fx_timer_res.release()
+        except Exception:
+            pass
         self._stop_tray_icon()
         if self._monitor_timer_id:
             try:
