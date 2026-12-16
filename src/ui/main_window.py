@@ -26,6 +26,7 @@ from core.updater import (
     check_latest_release, check_for_update, download_update_asset,
     UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
 )
+from core.diagnostics import classify_login_result, diagnose_network
 from core.self_update import update_paths
 from version import APP_VERSION
 from ui.hud_splash import HudSplash
@@ -123,6 +124,16 @@ _STATUS_COLORS = {
     "#2CC985": ("#237a58", "#63e6b0"),
     "#FF6B6B": ("#9b3c45", "#ff8f9f"),
 }
+_NETDIAG_COLORS = {
+    "ok": _STATUS_COLORS["#2CC985"],
+    "warn": _STATUS_COLORS["#FFA500"],
+    "fail": _STATUS_COLORS["#FF6B6B"],
+    "info": _STATUS_COLORS["gray"],
+    "unknown": _STATUS_COLORS["gray"],
+}
+_NETDIAG_SYMBOLS = {
+    "ok": "✓", "warn": "!", "fail": "✗", "info": "i", "unknown": "?",
+}
 
 
 class _TabFacade:
@@ -206,6 +217,11 @@ class MainWindow(ctk.CTk):
         self._activity_bar = None
         self._network_probe_active = False
         self._diag_jobs = 0
+        self._last_login_result = None
+        self._last_login_at = None
+        self._netdiag_running = False
+        self._netdiag_report = ""
+        self._netdiag_seq = 0
         # Background monitoring state
         self._background_monitor = bool(initial_cfg.get("background_monitor", False))
         self._monitor_timer_id = None
@@ -1368,10 +1384,11 @@ class MainWindow(ctk.CTk):
         nav = ctk.CTkFrame(shell, fg_color=_PALETTE["bg"])
         nav.pack(fill="x", pady=(0, 8))
         self.tab_buttons = {}
-        for name, index in (("登录", "01"), ("配置", "02")):
+        for name, index in (("登录", "01"), ("配置", "02"), ("断网诊断", "03")):
             button = HudButton(
                 nav, colors=self._raw, bg_key="bg",
-                text=f"{index} / {name}", width=108, height=38,
+                text=f"{index} / {name}", width=(108 if name != "断网诊断" else 118),
+                height=38,
                 shape="tab", variant="tab", font_size=11,
                 command=lambda value=name: self._select_tab(value))
             button.pack(side="left", padx=(0, 6))
@@ -1390,10 +1407,12 @@ class MainWindow(ctk.CTk):
         self._tab_host.pack(fill="both", expand=True)
         self.tab_login = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
         self.tab_config = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
+        self.tab_netdiag = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
         self.tabview = _TabFacade(self)
 
         self._build_login_tab()
         self._build_config_tab()
+        self._build_netdiag_tab()
         self._select_tab("登录")
 
     def _build_login_tab(self):
@@ -1725,6 +1744,253 @@ class MainWindow(ctk.CTk):
             text_color=_PALETTE["faint"])
         self.lbl_version.pack(side="right", padx=(0, 8))
 
+    def _build_netdiag_tab(self):
+        wrap = ctk.CTkFrame(self.tab_netdiag, fg_color=_PALETTE["surface"])
+        wrap.pack(fill="both", expand=True, padx=16, pady=(12, 10))
+
+        head = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
+        head.pack(fill="x", pady=(0, 4))
+        title_col = ctk.CTkFrame(head, fg_color=_PALETTE["surface"])
+        title_col.pack(side="left")
+        ctk.CTkLabel(
+            title_col, text="断网诊断", anchor="w",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=_PALETTE["text"]).pack(anchor="w")
+        ctk.CTkLabel(
+            title_col, text="NETWORK DIAGNOSTICS · READ ONLY", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=8),
+            text_color=_PALETTE["metal"]).pack(anchor="w")
+        actions = ctk.CTkFrame(head, fg_color=_PALETTE["surface"])
+        actions.pack(side="right")
+        self.btn_netdiag_copy = HudButton(
+            actions, colors=self._raw, bg_key="surface",
+            text="复制报告", width=92, height=36, shape="mini",
+            variant="ghost", font_size=11,
+            command=self._on_netdiag_copy)
+        self.btn_netdiag_copy.pack(side="right", padx=(6, 0))
+        self.btn_netdiag_run = HudButton(
+            actions, colors=self._raw, bg_key="surface",
+            text="开始诊断", width=108, height=36, shape="chamfer",
+            variant="primary", cut=10, font_size=11,
+            command=self._on_netdiag_run)
+        self.btn_netdiag_run.pack(side="right")
+        self.btn_netdiag_copy.configure(state="disabled")
+
+        ctk.CTkLabel(
+            wrap,
+            text="只读检测：不修改网络配置、不发送登录请求；账号类结论来自门户最近一次登录返回。",
+            anchor="w", justify="left", wraplength=520,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["faint"]).pack(fill="x", pady=(0, 7))
+
+        summary_card = ctk.CTkFrame(
+            wrap, fg_color=_PALETTE["surface_2"], corner_radius=2,
+            border_width=1, border_color=_PALETTE["line_soft"])
+        summary_card.pack(fill="x", pady=(0, 8))
+        top = ctk.CTkFrame(summary_card, fg_color=_PALETTE["surface_2"])
+        top.pack(fill="x", padx=12, pady=(8, 0))
+        ctk.CTkLabel(
+            top, text="// DIAGNOSIS", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=8, weight="bold"),
+            text_color=_PALETTE["metal"]).pack(side="left")
+        self.lbl_netdiag_time = ctk.CTkLabel(
+            top, text="尚未检测", anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=9),
+            text_color=_PALETTE["faint"])
+        self.lbl_netdiag_time.pack(side="right")
+        self.lbl_netdiag_title = ctk.CTkLabel(
+            summary_card, text="尚未检测", anchor="w",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=_PALETTE["text"])
+        self.lbl_netdiag_title.pack(fill="x", padx=12, pady=(3, 2))
+        self.lbl_netdiag_detail = ctk.CTkLabel(
+            summary_card,
+            text="点击「开始诊断」只读检查本机网络配置、校园门户、外网和最近登录结果。",
+            anchor="w", justify="left", wraplength=505,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"])
+        self.lbl_netdiag_detail.pack(fill="x", padx=12)
+        self.lbl_netdiag_suggest = ctk.CTkLabel(
+            summary_card, text="", anchor="w", justify="left",
+            wraplength=505, font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["text_soft"])
+        self.lbl_netdiag_suggest.pack(fill="x", padx=12, pady=(2, 8))
+
+        self.netdiag_results = ctk.CTkScrollableFrame(
+            wrap, fg_color=_PALETTE["surface"], corner_radius=2,
+            border_width=1, border_color=_PALETTE["line_soft"])
+        self.netdiag_results.pack(fill="both", expand=True)
+        self._netdiag_placeholder = ctk.CTkLabel(
+            self.netdiag_results,
+            text="暂无诊断结果\n点击「开始诊断」检查：网卡 / IP / 网关 / DNS / 代理与 VPN / 校园门户 / 外网 / 最近登录结果",
+            justify="center", wraplength=440,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["faint"])
+        self._netdiag_placeholder.pack(fill="x", padx=12, pady=28)
+
+    def _netdiag_clear_results(self):
+        self._netdiag_placeholder = None
+        for child in self.netdiag_results.winfo_children():
+            try:
+                child.destroy()
+            except Exception:
+                pass
+
+    def _netdiag_set_summary(self, level, title, detail="", suggestions=None,
+                             time_text=""):
+        color = _NETDIAG_COLORS.get(level, _NETDIAG_COLORS["info"])
+        self.lbl_netdiag_title.configure(text=title, text_color=color)
+        self.lbl_netdiag_detail.configure(text=detail or "")
+        if suggestions:
+            shown = suggestions[:3]
+            text = "建议：" + "  ".join(f"{index + 1}) {item}"
+                                      for index, item in enumerate(shown))
+            if len(suggestions) > 3:
+                text += "  …（完整内容见报告）"
+            self.lbl_netdiag_suggest.configure(text=text)
+        else:
+            self.lbl_netdiag_suggest.configure(text="")
+        self.lbl_netdiag_time.configure(text=time_text or "尚未检测")
+
+    def _netdiag_render(self, result):
+        self._netdiag_clear_results()
+        summary = result.get("summary") or {}
+        level = str(summary.get("level") or "unknown")
+        self._netdiag_set_summary(
+            level, str(summary.get("title") or "无法确定断网原因"),
+            str(summary.get("detail") or ""),
+            summary.get("suggestions") or [],
+            str(result.get("generated_at") or ""))
+        self._netdiag_report = str(result.get("report") or "")
+        try:
+            self.btn_netdiag_copy.configure(
+                state="normal" if self._netdiag_report else "disabled")
+        except Exception:
+            pass
+        checks = result.get("checks") or []
+        if not checks:
+            ctk.CTkLabel(
+                self.netdiag_results, text="没有可显示的诊断项。",
+                text_color=_PALETTE["faint"]).pack(padx=12, pady=20)
+            return
+        current_group = None
+        for item in checks:
+            group = str(item.get("group") or "其他")
+            if group != current_group:
+                current_group = group
+                ctk.CTkLabel(
+                    self.netdiag_results, text=f"// {group}", anchor="w",
+                    font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+                    text_color=_PALETTE["metal"]).pack(
+                        fill="x", padx=(4, 8), pady=(6, 2))
+            status = str(item.get("status") or "unknown")
+            color = _NETDIAG_COLORS.get(status, _NETDIAG_COLORS["unknown"])
+            row = ctk.CTkFrame(
+                self.netdiag_results, fg_color=_PALETTE["surface_2"],
+                corner_radius=2, border_width=1,
+                border_color=_PALETTE["line_soft"])
+            row.pack(fill="x", padx=(2, 8), pady=2)
+            ctk.CTkLabel(
+                row, text=_NETDIAG_SYMBOLS.get(status, "?"), width=22,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                text_color=color).pack(side="left", padx=(8, 4), pady=(5, 5),
+                                       anchor="n")
+            text_col = ctk.CTkFrame(row, fg_color=_PALETTE["surface_2"])
+            text_col.pack(side="left", fill="x", expand=True,
+                          padx=(0, 8), pady=(5, 5))
+            ctk.CTkLabel(
+                text_col, text=str(item.get("title") or ""), anchor="w",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=_PALETTE["text"]).pack(anchor="w")
+            ctk.CTkLabel(
+                text_col, text=str(item.get("detail") or ""), anchor="w",
+                justify="left", wraplength=440,
+                font=ctk.CTkFont(size=10),
+                text_color=_PALETTE["muted"]).pack(anchor="w")
+            hint = str(item.get("hint") or "")
+            if hint:
+                ctk.CTkLabel(
+                    text_col, text=hint, anchor="w", justify="left",
+                    wraplength=440, font=ctk.CTkFont(size=9),
+                    text_color=_PALETTE["faint"]).pack(anchor="w", pady=(1, 0))
+
+    def _on_netdiag_copy(self):
+        report = self._netdiag_report
+        if not report:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(report)
+            self.update_idletasks()
+            self._log("断网诊断报告已复制到剪贴板")
+        except Exception as exc:
+            self._log(f"复制诊断报告失败：{str(exc)[:80]}")
+
+    def _on_netdiag_run(self):
+        if self._netdiag_running or self._quitting:
+            return
+        self._netdiag_running = True
+        self._netdiag_seq += 1
+        seq = self._netdiag_seq
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+        last_login = dict(self._last_login_result) if isinstance(
+            self._last_login_result, dict) else None
+        last_login_at = self._last_login_at
+        try:
+            self.btn_netdiag_run.configure(state="disabled", text="检测中...")
+            self.btn_netdiag_copy.configure(state="disabled")
+        except Exception:
+            pass
+        self._netdiag_clear_results()
+        ctk.CTkLabel(
+            self.netdiag_results,
+            text="正在检测本机网络配置、校园门户与外网，请稍候…",
+            justify="center", wraplength=440,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"]).pack(fill="x", padx=12, pady=28)
+        self._netdiag_set_summary(
+            "info", "正在检测…",
+            "读取网卡/IP/网关/DNS/代理与 VPN，并探测校园门户和外网；通常需要几秒。",
+            [], "")
+
+        def _run():
+            try:
+                result = diagnose_network(
+                    cfg, last_login=last_login, last_login_at=last_login_at)
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "generated_at": datetime.datetime.now().strftime(
+                        "%Y-%m-%d %H:%M:%S"),
+                    "summary": {
+                        "level": "warn", "title": "诊断执行失败",
+                        "detail": str(exc)[:200], "suggestions": [],
+                    },
+                    "checks": [],
+                    "report": f"断网诊断执行失败：{exc}",
+                }
+            self._post_to_ui(
+                lambda: self._handle_netdiag_result(seq, result))
+
+        threading.Thread(
+            target=_run, daemon=True, name="AUST-netdiag").start()
+
+    def _handle_netdiag_result(self, seq, result):
+        if self._quitting or seq != self._netdiag_seq:
+            return
+        self._netdiag_running = False
+        try:
+            self.btn_netdiag_run.configure(state="normal", text="开始诊断")
+        except Exception:
+            pass
+        self._netdiag_render(result)
+        summary = result.get("summary") or {}
+        self._log(
+            f"断网诊断：{summary.get('title', '诊断完成')}（详情见「断网诊断」页）")
+
     # ==================== 主题 / 标签切换 ====================
 
     def _on_tab_changed(self, value):
@@ -1732,15 +1998,17 @@ class MainWindow(ctk.CTk):
         self._select_tab(value)
 
     def _select_tab(self, value):
-        if value not in ("登录", "配置"):
+        if value not in ("登录", "配置", "断网诊断"):
             return
         self._active_tab = value
-        if value == "登录":
-            self.tab_config.pack_forget()
-            self.tab_login.pack(fill="both", expand=True)
-        else:
-            self.tab_login.pack_forget()
-            self.tab_config.pack(fill="both", expand=True)
+        for frame in (self.tab_login, self.tab_config, self.tab_netdiag):
+            frame.pack_forget()
+        target = {
+            "登录": self.tab_login,
+            "配置": self.tab_config,
+            "断网诊断": self.tab_netdiag,
+        }[value]
+        target.pack(fill="both", expand=True)
         self._update_tab_styles()
 
     def _update_tab_styles(self):
@@ -2554,8 +2822,18 @@ class MainWindow(ctk.CTk):
 
         threading.Thread(target=_run, daemon=True).start()
 
+    def _remember_login_result(self, result):
+        """Keep the latest login result for the read-only network diagnostics."""
+        try:
+            self._last_login_result = dict(result) if isinstance(result, dict) else None
+            self._last_login_at = datetime.datetime.now()
+        except Exception:
+            self._last_login_result = None
+            self._last_login_at = None
+
     def _handle_monitor_login_result(self, result, cfg, action_epoch):
         self._set_buttons_enabled(True)
+        self._remember_login_result(result)
         user_intervened = action_epoch != self._monitor_epoch
         if result.get("ghost"):
             self._is_logged_in = False
@@ -2832,6 +3110,7 @@ class MainWindow(ctk.CTk):
 
     def _handle_login_result(self, result: dict, auto: bool = False):
         self._set_buttons_enabled(True)
+        self._remember_login_result(result)
         self._cancel_auto_retry()
         if result.get("ghost"):
             # 服务器返回在线，但外网不通（幽灵会话）
@@ -2873,9 +3152,19 @@ class MainWindow(ctk.CTk):
         self._set_status("登录失败 ✗", "#FF6B6B")
         # 账号密码错误时弹窗提示（自动登录启动时不弹窗打扰）
         msg = result.get("message", "")
-        if not auto and ("密码" in msg or "账号" in msg or result.get("raw_result") == 0):
-            messagebox.showerror("登录失败", "账号或密码错误，请检查配置")
+        if not auto:
+            account_check = classify_login_result(result)
+            category = account_check.get("category")
+            if category in ("arrears", "disabled", "kicked", "limit", "binding"):
+                messagebox.showerror(
+                    "登录失败",
+                    f"{account_check.get('title', '登录失败')}\n\n"
+                    f"{account_check.get('detail', '')}")
+            elif category == "password" or "密码" in msg or result.get("raw_result") == 0:
+                messagebox.showerror("登录失败", "账号或密码错误，请检查配置")
         self._log(result.get("message", "登录失败"))
+        if not auto:
+            self._log("提示：可打开「断网诊断」查看可能的断网原因")
 
         if auto:
             if self._monitor_is_active() and self._monitor_window_is_open():
