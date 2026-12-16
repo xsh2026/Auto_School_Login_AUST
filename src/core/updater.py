@@ -26,6 +26,28 @@ DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 20 * 60
 DOWNLOAD_MIN_SPEED_BPS = 40 * 1024
 DOWNLOAD_SPEED_GRACE_SECONDS = 60
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+UPDATE_CHECK_RETRIES = 2
+UPDATE_CHECK_RETRY_DELAY = 0.4
+
+
+def _describe_request_error(exc):
+    """Return a concise, user-facing description of a network/TLS failure."""
+    text = str(exc or "")
+    lowered = text.lower()
+    if (isinstance(exc, requests.exceptions.SSLError)
+            or "certificate verify failed" in lowered
+            or "certificate_verify_failed" in lowered):
+        reason = "TLS 握手失败"
+        if "certificate verify failed" in lowered or "certificate_verify_failed" in lowered:
+            reason = "证书校验失败"
+        if "key too weak" in lowered:
+            reason += "（证书密钥强度不足）"
+        return f"{reason}；可能是校园网/代理临时干扰，请稍后重试"
+    if isinstance(exc, requests.exceptions.Timeout) or "timed out" in lowered:
+        return "连接超时"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "网络连接失败（可能是 DNS、链路或代理异常）"
+    return text[:160]
 
 
 def normalize_sha256(value):
@@ -62,7 +84,9 @@ def is_newer_version(remote_version, current_version):
     return remote > current
 
 
-def check_latest_release(current_version, timeout=8, api_url=RELEASES_LATEST_API):
+def check_latest_release(current_version, timeout=8, api_url=RELEASES_LATEST_API,
+                         retries=UPDATE_CHECK_RETRIES,
+                         retry_delay=UPDATE_CHECK_RETRY_DELAY):
     """Query GitHub's latest release and compare it with current_version.
 
     Returns a dict:
@@ -79,23 +103,46 @@ def check_latest_release(current_version, timeout=8, api_url=RELEASES_LATEST_API
         "User-Agent": f"AUST-School-Login-Updater/{current_version}",
     }
     tls_fallback = False
-    try:
-        response = requests.get(
-            api_url, headers=headers, timeout=timeout, verify=True)
-    except requests.exceptions.SSLError:
-        # 某些校园网/网络加速器（如 FastGithub）会替换 HTTPS 证书。
-        # 第一阶段只读取版本信息并打开官方 GitHub 页面，不下载/执行文件；
-        # 降级读取时仍会限定页面链接必须是本仓库的 GitHub Release。
+    response = None
+    last_error = ""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                response = requests.get(
-                    api_url, headers=headers, timeout=timeout, verify=False)
-            tls_fallback = True
+            response = requests.get(
+                api_url, headers=headers, timeout=timeout, verify=True)
+        except requests.exceptions.SSLError:
+            # 某些校园网/网络加速器（如 FastGithub）会替换 HTTPS 证书。
+            # 第一阶段只读取版本信息并打开官方 GitHub 页面，不下载/执行文件；
+            # 降级读取时仍会限定页面链接必须是本仓库的 GitHub Release。
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    response = requests.get(
+                        api_url, headers=headers, timeout=timeout, verify=False)
+                tls_fallback = True
+                last_error = ""
+                break
+            except Exception as exc:
+                last_error = _describe_request_error(exc)
+                break
         except Exception as exc:
-            return {"ok": False, "error": f"网络请求失败: {exc}"}
-    except Exception as exc:
-        return {"ok": False, "error": f"网络请求失败: {exc}"}
+            last_error = _describe_request_error(exc)
+            response = None
+            if attempt + 1 < attempts:
+                time.sleep(max(0.0, float(retry_delay)) * (attempt + 1))
+                continue
+            break
+        status = getattr(response, "status_code", 0)
+        if status == 200 or not (500 <= status < 600) or attempt + 1 >= attempts:
+            break
+        last_error = f"GitHub 返回 HTTP {status}"
+        time.sleep(max(0.0, float(retry_delay)) * (attempt + 1))
+
+    if response is None:
+        if not last_error:
+            last_error = "未知网络错误"
+        suffix = f"（已重试 {attempts - 1} 次）" if attempts > 1 else ""
+        return {"ok": False, "error": f"网络请求失败{suffix}: {last_error}"}
 
     status = getattr(response, "status_code", 0)
     if status != 200:
@@ -167,7 +214,9 @@ def _is_local_http(url):
         return False
 
 
-def check_update_feed(feed_url, current_version, timeout=8):
+def check_update_feed(feed_url, current_version, timeout=8,
+                      retries=UPDATE_CHECK_RETRIES,
+                      retry_delay=UPDATE_CHECK_RETRY_DELAY):
     """Fetch the self-hosted update manifest (e.g. Aliyun ECS).
 
     The manifest is trusted only over HTTPS (localhost HTTP is allowed for
@@ -185,12 +234,29 @@ def check_update_feed(feed_url, current_version, timeout=8):
         "User-Agent": f"AUST-School-Login-Updater/{current_version}",
         "Cache-Control": "no-cache",
     }
-    try:
-        response = requests.get(feed_url, headers=headers, timeout=timeout)
-    except Exception as exc:
+    response = None
+    last_error = ""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            response = requests.get(feed_url, headers=headers, timeout=timeout)
+        except Exception as exc:
+            last_error = _describe_request_error(exc)
+            response = None
+            if attempt + 1 < attempts:
+                time.sleep(max(0.0, float(retry_delay)) * (attempt + 1))
+                continue
+            break
+        status = getattr(response, "status_code", 0)
+        if status == 200 or not (500 <= status < 600) or attempt + 1 >= attempts:
+            break
+        last_error = f"更新源返回 HTTP {status}"
+        time.sleep(max(0.0, float(retry_delay)) * (attempt + 1))
+    if response is None:
+        suffix = f"（已重试 {attempts - 1} 次）" if attempts > 1 else ""
         return {
             "ok": False,
-            "error": f"更新源请求失败: {exc}",
+            "error": f"更新源请求失败{suffix}: {last_error or '未知网络错误'}",
             "source": "mirror",
         }
     status = getattr(response, "status_code", 0)
@@ -295,7 +361,9 @@ def check_for_update(current_version, feed_url="", timeout=8):
         result["source"] = "github"
         result["feed_error"] = feed_error
         if feed_error:
-            result["error"] = f"{result.get('error', '检查失败')}；更新源：{feed_error}"
+            result["error"] = (
+                f"阿里云更新源不可用（{feed_error}）；"
+                f"GitHub 兜底也失败（{result.get('error', '未知错误')}）")
     return result
 
 

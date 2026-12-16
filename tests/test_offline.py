@@ -693,9 +693,26 @@ class UpdateCheckTests(unittest.TestCase):
 
     def test_network_error_is_reported(self):
         self._patch_get(exc=requests.ConnectionError("offline"))
-        result = updater.check_latest_release("2.2.0")
+        result = updater.check_latest_release("2.2.0", retry_delay=0)
         self.assertFalse(result["ok"])
         self.assertIn("网络请求失败", result["error"])
+
+    def test_github_retries_502_then_succeeds(self):
+        old_get = updater.requests.get
+        calls = []
+        payload = {"tag_name": "v9.9.9", "assets": []}
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                return self.FakeJsonResponse(502, {"message": "bad gateway"})
+            return self.FakeJsonResponse(200, payload)
+
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.check_latest_release("2.2.0", retry_delay=0)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(calls), 2)
 
     def test_untrusted_release_urls_are_replaced(self):
         payload = {
@@ -953,6 +970,59 @@ class UpdateFeedTests(unittest.TestCase):
         self.assertEqual(result["source"], "github-fallback")
         self.assertIn("feed down", result["feed_error"])
         self.assertEqual(calls, ["feed", "github"])
+
+    def test_both_sources_failure_reports_both(self):
+        old_feed = updater.check_update_feed
+        old_github = updater.check_latest_release
+        updater.check_update_feed = lambda *a, **k: {
+            "ok": False, "error": "mirror timeout"}
+        updater.check_latest_release = lambda *a, **k: {
+            "ok": False, "error": "GitHub 返回 HTTP 502"}
+        self.addCleanup(
+            lambda: setattr(updater, "check_update_feed", old_feed))
+        self.addCleanup(
+            lambda: setattr(updater, "check_latest_release", old_github))
+        result = updater.check_for_update(
+            "2.4.0", "https://www.xushuhe.com/aust/latest.json")
+        self.assertFalse(result["ok"])
+        self.assertIn("阿里云更新源不可用", result["error"])
+        self.assertIn("mirror timeout", result["error"])
+        self.assertIn("GitHub 兜底也失败", result["error"])
+        self.assertIn("502", result["error"])
+
+    def test_feed_retries_transient_tls_error_then_succeeds(self):
+        old_get = updater.requests.get
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                raise requests.exceptions.SSLError(
+                    "certificate verify failed: EE certificate key too weak")
+            return self.FakeJsonResponse(200, self._feed_payload())
+
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.check_update_feed(
+            "https://www.xushuhe.com/aust/latest.json", "2.4.0",
+            retry_delay=0)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(calls), 2)
+
+    def test_feed_tls_error_message_is_concise(self):
+        old_get = updater.requests.get
+        updater.requests.get = lambda *a, **k: (_ for _ in ()).throw(
+            requests.exceptions.SSLError(
+                "certificate verify failed: EE certificate key too weak "
+                "(SSL: CERTIFICATE_VERIFY_FAILED)"))
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.check_update_feed(
+            "https://www.xushuhe.com/aust/latest.json", "2.4.0",
+            retries=0, retry_delay=0)
+        self.assertFalse(result["ok"])
+        self.assertIn("证书校验失败", result["error"])
+        self.assertIn("证书密钥强度不足", result["error"])
+        self.assertLess(len(result["error"]), 180)
 
     def test_feed_success_does_not_call_github(self):
         old_feed = updater.check_update_feed
