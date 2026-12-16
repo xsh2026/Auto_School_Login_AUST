@@ -2,6 +2,20 @@
 
 本项目版本号定义在 `src/version.py`（`APP_VERSION`），GitHub Release tag 使用 `vX.Y.Z` 格式，两者保持同步。
 
+## [2.4.1] - 2026-12-16
+
+### 修复
+- 阿里云更新源 `release_url` 改为指向 `releases/vX.Y.Z/index.html`（Next.js 静态目录不会自动索引，原目录地址会 308 重定向到 404）
+- `publish_mirror.py` 同步修正，并输出 `release_url` 便于核对
+- `docs/ALIYUN_MIRROR.md` 更新清单示例与说明
+
+### 验证与部署
+- 阿里云更新源已部署到 `https://www.xushuhe.com/aust/`：
+  - `latest.json` 可访问
+  - `releases/v2.4.0/AUST.exe` 可下载（本机实测约 1.4MB/s，25.5 秒下载 38MB）
+- 单元测试：`57 passed, 10 subtests passed`
+- 本版本对应 Git tag `v2.4.1`
+
 ## [2.4.0] - 2026-12-16
 
 ### 新增

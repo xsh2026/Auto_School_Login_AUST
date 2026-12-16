@@ -56,7 +56,7 @@ dist/mirror/aust/
   "version": "2.4.0",
   "tag": "v2.4.0",
   "published_at": "2026-12-16T10:00:00Z",
-  "release_url": "https://www.xushuhe.com/aust/releases/v2.4.0/",
+  "release_url": "https://www.xushuhe.com/aust/releases/v2.4.0/index.html",
   "notes": "更新说明文本",
   "asset_url": "https://www.xushuhe.com/aust/releases/v2.4.0/AUST.exe",
   "asset_sha256": "64位十六进制SHA256",
@@ -69,7 +69,7 @@ dist/mirror/aust/
 - 更新源必须是 HTTPS（仅 `127.0.0.1/localhost` 可用于本地测试）；
 - `asset_url` 必须与 `latest.json` 同源，且位于其所在目录下（`/aust/`）；
 - `asset_sha256` 必填，缺失则不会自动更新；
-- `release_url` 也限制同源；打开下载页时不会跳到其他域名。
+- `release_url` 也限制同源；打开下载页时不会跳到其他域名。Next.js 静态目录不会自动索引，所以发布脚本把 `release_url` 指向 `.../index.html`（不要写成 `.../v2.4.0/`，否则会 308 重定向到 404）。
 
 ## 四、程序侧配置
 

@@ -112,7 +112,9 @@ def main():
     sha = sha256_file(asset_path)
     size = asset_path.stat().st_size
     asset_url = f"{base_url}releases/{tag}/{asset_name}"
-    release_url = f"{base_url}releases/{tag}/"
+    # Next.js public/ 下目录不会自动作为 index 页面；使用明确的 index.html 路径，
+    # 避免浏览器打开 /releases/vX.Y.Z/ 时被 308 重定向到 404。
+    release_url = f"{base_url}releases/{tag}/index.html"
     published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     (release_dir / "index.html").write_text(
@@ -144,6 +146,7 @@ def main():
     print(f"  releases/{tag}/index.html")
     print(f"  SHA256: {sha}")
     print(f"  asset_url: {asset_url}")
+    print(f"  release_url: {release_url}")
     print("\n上传顺序：先上传 releases/ 下的文件，最后替换 latest.json。")
     print("目标（Next.js 站点）：<站点目录>/public/aust/")
     print(f"验证：{base_url}latest.json")
