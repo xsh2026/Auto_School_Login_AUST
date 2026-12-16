@@ -2,6 +2,7 @@
 不会触发真实的校园网登录/注销，也不会改动用户配置。"""
 
 import json
+import hashlib
 import os
 import sys
 import tempfile
@@ -18,8 +19,10 @@ import requests  # noqa: E402
 
 import core.config as config  # noqa: E402
 import core.login as login  # noqa: E402
+import core.self_update as self_update  # noqa: E402
 import core.updater as updater  # noqa: E402
 import main as app_main  # noqa: E402
+import version  # noqa: E402
 
 
 class FakeResponse:
@@ -537,6 +540,8 @@ class UpdateCheckTests(unittest.TestCase):
             "assets": [{
                 "name": "AUST.exe",
                 "browser_download_url": "https://github.com/xsh2026/Auto_School_Login_AUST/releases/download/v9.9.9/AUST.exe",
+                "digest": "sha256:" + "a" * 64,
+                "size": 123456,
             }],
         }
         calls = self._patch_get(self.FakeJsonResponse(200, payload))
@@ -549,6 +554,8 @@ class UpdateCheckTests(unittest.TestCase):
             result["asset_url"],
             "https://github.com/xsh2026/Auto_School_Login_AUST/releases/download/v9.9.9/AUST.exe")
         self.assertFalse(result["tls_fallback"])
+        self.assertEqual(result["asset_sha256"], "a" * 64)
+        self.assertEqual(result["asset_size"], 123456)
         self.assertIn("releases/latest", calls[0][0])
         self.assertIn("AUST-School-Login-Updater/2.2.0",
                       calls[0][1]["headers"]["User-Agent"])
@@ -606,6 +613,264 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["tls_fallback"])
         self.assertEqual(calls, [True, False])
+
+
+class UpdateDownloadTests(unittest.TestCase):
+    class FakeStreamResponse:
+        def __init__(self, chunks, status_code=200):
+            self.chunks = list(chunks)
+            self.status_code = status_code
+            self.headers = {"Content-Length": str(sum(len(c) for c in self.chunks))}
+            self.closed = False
+
+        def iter_content(self, chunk_size=65536):
+            for chunk in self.chunks:
+                yield chunk
+
+        def close(self):
+            self.closed = True
+
+    def _patch_stream_get(self, response=None, exc_on_verify=None):
+        old_get = updater.requests.get
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            if exc_on_verify is not None and kwargs.get("verify") is True:
+                raise exc_on_verify
+            return response
+
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        return calls
+
+    def test_download_verifies_sha256_and_writes_file(self):
+        content = b"new-exe-payload-" * 1000
+        sha = hashlib.sha256(content).hexdigest()
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        response = self.FakeStreamResponse([content[:5000], content[5000:]])
+        calls = self._patch_stream_get(response)
+        progress = []
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(
+                url, dest, "sha256:" + sha,
+                progress_cb=lambda done, total: progress.append((done, total)))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["sha256"], sha)
+            self.assertFalse(result["tls_fallback"])
+            self.assertEqual(Path(dest).read_bytes(), content)
+            self.assertFalse(os.path.exists(dest + ".part"))
+        self.assertEqual(progress, [(5000, len(content)), (len(content), len(content))])
+        self.assertTrue(response.closed)
+        self.assertEqual(calls[0][1]["stream"], True)
+        self.assertEqual(calls[0][1]["verify"], True)
+
+    def test_download_checksum_mismatch_leaves_no_file(self):
+        content = b"tampered"
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        self._patch_stream_get(self.FakeStreamResponse([content]))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(url, dest, "0" * 64)
+            self.assertFalse(result["ok"])
+            self.assertIn("SHA256", result["error"])
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+    def test_download_rejects_untrusted_url_and_missing_digest(self):
+        old_get = updater.requests.get
+        calls = []
+        updater.requests.get = lambda *a, **k: calls.append((a, k))
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        result = updater.download_update_asset(
+            "https://evil.example/AUST.exe", "x.exe", "a" * 64)
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        result = updater.download_update_asset(
+            "https://github.com/xsh2026/Auto_School_Login_AUST/releases/download/v1/AUST.exe",
+            "x.exe", "")
+        self.assertFalse(result["ok"])
+        self.assertIn("SHA256", result["error"])
+        self.assertEqual(calls, [])
+
+    def test_download_ssl_fallback_still_checks_hash(self):
+        content = b"payload-through-proxy"
+        sha = hashlib.sha256(content).hexdigest()
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        calls = self._patch_stream_get(
+            self.FakeStreamResponse([content]),
+            exc_on_verify=requests.exceptions.SSLError("unable to verify"))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(url, dest, sha)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["tls_fallback"])
+        self.assertEqual([c[1].get("verify") for c in calls], [True, False])
+
+
+class SelfUpdateTests(unittest.TestCase):
+    class FakeProc:
+        def __init__(self, exit_code=None):
+            self.exit_code = exit_code
+
+        def poll(self):
+            return self.exit_code
+
+    def _prepare(self, tmp):
+        target = os.path.join(tmp, "AUST.exe")
+        payload = os.path.join(tmp, "AUST.exe.update.payload")
+        helper = os.path.join(tmp, "AUST.exe.update.helper.exe")
+        Path(target).write_bytes(b"OLD-VERSION")
+        Path(payload).write_bytes(b"NEW-VERSION")
+        Path(helper).write_bytes(b"HELPER")
+        sha = hashlib.sha256(b"NEW-VERSION").hexdigest()
+        return target, payload, helper, sha
+
+    def test_replace_success_backs_up_and_cleans_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            calls = []
+
+            def launcher(path, cwd):
+                calls.append((path, cwd))
+                return self.FakeProc(None)
+
+            result = self_update.apply_update_files(
+                target, payload, sha, launcher=launcher, settle_seconds=0.05)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(target).read_bytes(), b"NEW-VERSION")
+            self.assertEqual(Path(result["backup"]).read_bytes(), b"OLD-VERSION")
+            self.assertFalse(os.path.exists(payload))
+            self.assertEqual(calls, [(target, tmp)])
+            self.assertTrue(os.path.exists(target + ".update.log"))
+
+    def test_checksum_mismatch_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            calls = []
+            result = self_update.apply_update_files(
+                target, payload, "0" * 64,
+                launcher=lambda path, cwd: calls.append(path),
+                settle_seconds=0)
+            self.assertFalse(result["ok"])
+            self.assertIn("校验失败", result["error"])
+            self.assertEqual(Path(target).read_bytes(), b"OLD-VERSION")
+            self.assertFalse(os.path.exists(target + ".bak"))
+            self.assertEqual(calls, [])
+
+    def test_launch_failure_rolls_back_and_relaunches_old(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            calls = []
+
+            def launcher(path, cwd):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise OSError("cannot start new version")
+                return self.FakeProc(None)
+
+            result = self_update.apply_update_files(
+                target, payload, sha, launcher=launcher, settle_seconds=0.05)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["rolled_back"])
+            self.assertEqual(Path(target).read_bytes(), b"OLD-VERSION")
+            self.assertFalse(os.path.exists(target + ".bak"))
+            self.assertEqual(calls, [target, target])
+
+    def test_quick_exit_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            calls = []
+
+            def launcher(path, cwd):
+                calls.append(path)
+                return self.FakeProc(1 if len(calls) == 1 else None)
+
+            result = self_update.apply_update_files(
+                target, payload, sha, launcher=launcher, settle_seconds=0.1)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["rolled_back"])
+            self.assertIn("立即退出", result["error"])
+            self.assertEqual(Path(target).read_bytes(), b"OLD-VERSION")
+            self.assertEqual(len(calls), 2)
+
+    def test_helper_validates_paths_and_waits_for_old_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            other_dir = os.path.join(tmp, "other")
+            os.makedirs(other_dir)
+            other_helper = os.path.join(other_dir, "helper.exe")
+            Path(other_helper).write_bytes(b"HELPER")
+            error = self_update.validate_helper_request(
+                other_helper, 123, target, payload, sha)
+            self.assertIn("同一目录", error)
+            error = self_update.validate_helper_request(
+                helper, 123, target, payload, "bad")
+            self.assertIn("SHA256", error)
+
+            old_wait = self_update.wait_for_process_exit
+            self_update.wait_for_process_exit = lambda pid, timeout=90: True
+            self.addCleanup(
+                lambda: setattr(self_update, "wait_for_process_exit", old_wait))
+            result = self_update.run_update_helper(
+                helper, 123, target, payload, sha, settle_seconds=0.05,
+                launcher=lambda path, cwd: self.FakeProc(None))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(target).read_bytes(), b"NEW-VERSION")
+            self.assertEqual(Path(target + ".bak").read_bytes(), b"OLD-VERSION")
+
+    def test_helper_timeout_does_not_replace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            old_wait = self_update.wait_for_process_exit
+            self_update.wait_for_process_exit = lambda pid, timeout=90: False
+            self.addCleanup(
+                lambda: setattr(self_update, "wait_for_process_exit", old_wait))
+            result = self_update.run_update_helper(
+                helper, 123, target, payload, sha, settle_seconds=0,
+                launcher=lambda path, cwd: self.FakeProc(None))
+            self.assertFalse(result["ok"])
+            self.assertIn("超时", result["error"])
+            self.assertEqual(Path(target).read_bytes(), b"OLD-VERSION")
+
+    def test_cleanup_removes_leftovers_but_keeps_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "AUST.exe")
+            paths = self_update.update_paths(target)
+            for path in [target, paths["helper"], paths["payload"],
+                         paths["log"], paths["backup"]]:
+                Path(path).write_bytes(b"x")
+            self.assertTrue(self_update.cleanup_update_leftovers(
+                target, attempts=1, interval=0.05))
+            self.assertTrue(os.path.exists(target))
+            self.assertTrue(os.path.exists(paths["backup"]))
+            self.assertFalse(os.path.exists(paths["helper"]))
+            self.assertFalse(os.path.exists(paths["payload"]))
+            self.assertFalse(os.path.exists(paths["log"]))
+
+
+class InstanceMarkerTests(unittest.TestCase):
+    def test_instance_marker_roundtrip_and_cleanup(self):
+        old_dir = app_main._INSTANCE_MARKER_DIR
+        old_file = app_main._INSTANCE_MARKER_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            app_main._INSTANCE_MARKER_DIR = tmp
+            app_main._INSTANCE_MARKER_FILE = os.path.join(tmp, "instance.json")
+            self.addCleanup(
+                lambda: setattr(app_main, "_INSTANCE_MARKER_DIR", old_dir))
+            self.addCleanup(
+                lambda: setattr(app_main, "_INSTANCE_MARKER_FILE", old_file))
+            app_main._write_instance_marker()
+            marker = app_main._read_instance_marker()
+            self.assertIsInstance(marker, dict)
+            self.assertEqual(marker["version"], version.APP_VERSION)
+            self.assertEqual(marker["pid"], os.getpid())
+            app_main._remove_instance_marker()
+            self.assertIsNone(app_main._read_instance_marker())
 
 
 class ConfigTests(unittest.TestCase):

@@ -4,6 +4,9 @@ AUST 校园网自动登录工具 — 程序入口
 
 import sys
 import os
+import json
+import tempfile
+import time
 import argparse
 import traceback
 
@@ -21,7 +24,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--silent", action="store_true",
                         help="静默模式：自动登录后退出，不显示窗口；开启后台监测时改为最小化后台运行")
+    parser.add_argument("--apply-update", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--update-old-pid", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--update-target", help=argparse.SUPPRESS)
+    parser.add_argument("--update-payload", help=argparse.SUPPRESS)
+    parser.add_argument("--update-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.apply_update:
+        _run_update_helper(args)
+        return
 
     if args.silent:
         monitor_enabled = False
@@ -41,6 +54,68 @@ def main():
 
 
 _GUI_MUTEX_NAME = "Local\\AUST_School_Login_GUI"
+_INSTANCE_MARKER_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+    "AUST_School_Login")
+_INSTANCE_MARKER_FILE = os.path.join(_INSTANCE_MARKER_DIR, "instance.json")
+
+
+def _read_instance_marker():
+    try:
+        with open(_INSTANCE_MARKER_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_instance_marker():
+    """Record running version/path so a newly launched version can warn clearly."""
+    try:
+        from version import APP_VERSION
+        os.makedirs(_INSTANCE_MARKER_DIR, exist_ok=True)
+        data = {
+            "version": APP_VERSION,
+            "pid": os.getpid(),
+            "executable": os.path.abspath(sys.executable),
+            "script": os.path.abspath(sys.argv[0]) if sys.argv else "",
+            "started_at": int(time.time()),
+        }
+        temp_file = _INSTANCE_MARKER_FILE + ".tmp"
+        with open(temp_file, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        os.replace(temp_file, _INSTANCE_MARKER_FILE)
+    except Exception:
+        pass
+
+
+def _remove_instance_marker():
+    try:
+        data = _read_instance_marker()
+        if data and int(data.get("pid", 0)) not in (0, os.getpid()):
+            return
+        if os.path.exists(_INSTANCE_MARKER_FILE):
+            os.remove(_INSTANCE_MARKER_FILE)
+    except Exception:
+        pass
+
+
+def _run_update_helper(args):
+    """Helper mode: wait for the old process, replace the exe, relaunch."""
+    try:
+        from core.self_update import run_update_helper, MAX_WAIT_SECONDS
+    except Exception as exc:
+        _show_error(f"更新辅助模块加载失败：{exc}")
+        return
+    result = run_update_helper(
+        sys.executable, args.update_old_pid, args.update_target,
+        args.update_payload, args.update_sha256,
+        wait_timeout=MAX_WAIT_SECONDS)
+    if not result.get("ok"):
+        _show_error(
+            "自动更新未完成：\n\n"
+            f"{result.get('error', '未知错误')}\n\n"
+            "旧版本仍可继续使用；也可以从 GitHub Releases 页面手动下载新版本。")
 
 
 def _acquire_gui_lock():
@@ -63,11 +138,34 @@ def _acquire_gui_lock():
             return True
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
             kernel32.CloseHandle(handle)
-            if not _activate_existing_window():
+            try:
+                from version import APP_VERSION
+            except Exception:
+                APP_VERSION = ""
+            marker = _read_instance_marker()
+            existing_version = str((marker or {}).get("version") or "")
+            if existing_version and existing_version == APP_VERSION:
+                if not _activate_existing_window():
+                    _show_info(
+                        "AUST 校园网自动登录已在运行。\n\n"
+                        "请从任务栏打开现有窗口；如需重启，请先退出已有程序。",
+                        "程序已在运行")
+            else:
+                if existing_version:
+                    detail = f"正在运行的版本：v{existing_version}"
+                else:
+                    detail = (
+                        "正在运行的实例没有版本标记，可能是旧版本"
+                        "（v2.2.0 及更早版本）。")
                 _show_info(
-                    "AUST 校园网自动登录已在运行。\n\n"
-                    "请从任务栏打开现有窗口；如需重启，请先退出已有程序。",
-                    "程序已在运行")
+                    "检测到另一个版本正在运行。\n\n"
+                    f"当前启动版本：v{APP_VERSION}\n"
+                    f"{detail}\n\n"
+                    "请先从托盘/窗口退出正在运行的旧版本，再启动新版本。\n"
+                    "同名路径上的自动更新会等待旧版本退出后自动替换，"
+                    "不需要同时运行两个版本。",
+                    "检测到旧版本正在运行")
+                _activate_existing_window()
             return None
         return handle
     except Exception:
@@ -110,6 +208,13 @@ def _run_gui(start_minimized: bool = False):
     lock = _acquire_gui_lock()
     if lock is None:
         return
+    _write_instance_marker()
+    if getattr(sys, "frozen", False):
+        try:
+            from core.self_update import schedule_update_cleanup
+            schedule_update_cleanup(sys.executable)
+        except Exception:
+            pass
     try:
         from ui.main_window import MainWindow
         app = MainWindow(start_minimized=start_minimized)
@@ -119,6 +224,7 @@ def _run_gui(start_minimized: bool = False):
     except Exception as e:
         _show_error(f"程序启动失败:\n{e}\n\n{traceback.format_exc()}")
     finally:
+        _remove_instance_marker()
         _release_gui_lock(lock)
 
 

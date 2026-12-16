@@ -4,6 +4,9 @@
 
 import os
 import sys
+import hashlib
+import shutil
+import subprocess
 import threading
 import time
 import datetime
@@ -20,8 +23,10 @@ from core.login import (
 )
 from core.config import load_config, save_config, ISP_LABELS
 from core.updater import (
-    check_latest_release, UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
+    check_latest_release, download_update_asset,
+    UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
 )
+from core.self_update import update_paths
 from version import APP_VERSION
 from ui.hud_splash import HudSplash
 from ui.hud_widgets import HudActivityBar, HudButton, HudPulse
@@ -241,6 +246,7 @@ class MainWindow(ctk.CTk):
         self._skipped_update_version = str(
             initial_cfg.get("skipped_update_version", "") or "").strip()
         self._update_checking = False
+        self._update_installing = False
         self._update_check_timer_id = None
         self._pending_update = None
         self._pending_update_timer_id = None
@@ -647,7 +653,8 @@ class MainWindow(ctk.CTk):
             busy = bool(
                 self._busy or self._network_probe_active
                 or self._diag_jobs > 0 or self._auto_retry_timer_id
-                or self._monitor_checking or self._update_checking)
+                or self._monitor_checking or self._update_checking
+                or self._update_installing)
             if self._activity_bar is not None:
                 self._activity_bar.set_active(busy)
                 if busy:
@@ -713,6 +720,9 @@ class MainWindow(ctk.CTk):
         self._update_check_timer_id = None
         if self._quitting or not self._auto_check_updates:
             return
+        if self._update_installing:
+            self._schedule_auto_update_check(60000)
+            return
         if self._update_checking:
             self._schedule_auto_update_check(60000)
             return
@@ -734,6 +744,9 @@ class MainWindow(ctk.CTk):
             self._log("自动检查更新已关闭")
 
     def _on_check_update_clicked(self):
+        if self._update_installing:
+            self._log("正在下载/安装更新，请稍候...")
+            return
         if self._update_checking:
             self._log("正在检查更新，请稍候...")
             return
@@ -764,7 +777,7 @@ class MainWindow(ctk.CTk):
             pass
 
     def _start_update_check(self, manual):
-        if self._quitting or self._update_checking:
+        if self._quitting or self._update_checking or self._update_installing:
             return
         self._cancel_update_check_timer()
         self._update_checking = True
@@ -850,7 +863,7 @@ class MainWindow(ctk.CTk):
     def _present_pending_update(self):
         self._pending_update_timer_id = None
         pending = self._pending_update
-        if pending is None or self._quitting:
+        if pending is None or self._quitting or self._update_installing:
             return
         try:
             visible = (not self._hidden_to_tray
@@ -868,30 +881,213 @@ class MainWindow(ctk.CTk):
         notes = str(result.get("release_notes") or "").strip()
         if len(notes) > 600:
             notes = notes[:600].rstrip() + "\n…"
-        release_url = str(result.get("release_url") or RELEASES_PAGE)
+        can_auto = bool(
+            getattr(sys, "frozen", False)
+            and result.get("asset_url")
+            and result.get("asset_sha256"))
         message = f"当前版本：v{APP_VERSION}\n最新版本：{latest}"
         if notes:
             message += f"\n\n{notes}"
+        if can_auto:
+            yes_line = (
+                "是：立即下载并自动更新（退出旧版 → 备份替换 → 重启；"
+                "保留 config.json，替换/启动失败自动恢复旧版）")
+        elif getattr(sys, "frozen", False):
+            yes_line = "是：打开 GitHub 下载页面（当前 Release 缺少自动更新校验信息）"
+        else:
+            yes_line = "是：打开 GitHub 下载页面（源码运行，无法自动替换）"
         message += (
-            "\n\n是：打开 GitHub 下载页面\n"
+            f"\n\n{yes_line}\n"
             "否：跳过此版本（不再自动提醒）\n"
             "取消：稍后提醒")
         choice = messagebox.askyesnocancel("发现新版本", message, parent=self)
         if choice is True:
-            try:
-                opened = bool(webbrowser.open(release_url))
-            except Exception:
-                opened = False
-            if opened:
-                self._log(f"已打开新版本 {tag} 的下载页面")
+            if can_auto:
+                self._begin_auto_update(result)
             else:
-                self._log(f"打开浏览器失败，请手动访问：{release_url}")
+                if getattr(sys, "frozen", False):
+                    self._log("当前 Release 缺少可用的 SHA256/下载地址，改为打开下载页面")
+                else:
+                    self._log("当前通过源码运行，无法自动替换，已打开下载页面")
+                self._open_release_page(result)
         elif choice is False:
             self._skipped_update_version = tag
             self._persist_update_state(skipped_update_version=tag)
             self._log(f"已跳过新版本 {tag}（手动检查时仍会提示）")
         else:
             self._log(f"已稍后提醒新版本 {tag}")
+
+    def _open_release_page(self, result):
+        tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
+        release_url = str(result.get("release_url") or RELEASES_PAGE)
+        try:
+            opened = bool(webbrowser.open(release_url))
+        except Exception:
+            opened = False
+        if opened:
+            self._log(f"已打开新版本 {tag} 的下载页面")
+        else:
+            self._log(f"打开浏览器失败，请手动访问：{release_url}")
+        return opened
+
+    def _cleanup_update_temp(self, paths):
+        for key in ("payload", "helper"):
+            path = paths.get(key)
+            if not path:
+                continue
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
+
+    def _fallback_manual_update(self, result, reason):
+        self._update_installing = False
+        self._restore_update_button()
+        self._log(f"无法自动更新：{reason}；可改为手动下载")
+        if self._quitting:
+            return
+        try:
+            choice = messagebox.askyesno(
+                "自动更新",
+                f"自动更新未完成：\n\n{reason}\n\n"
+                "是否打开 GitHub 下载页面手动更新？",
+                parent=self)
+        except Exception:
+            choice = False
+        if choice:
+            self._open_release_page(result)
+
+    def _begin_auto_update(self, result):
+        """Download, verify, prepare helper, then exit so it can replace the exe."""
+        if self._quitting or self._update_installing:
+            return
+        if not getattr(sys, "frozen", False):
+            self._fallback_manual_update(result, "当前通过源码运行，无法替换源码文件")
+            return
+        asset_url = str(result.get("asset_url") or "")
+        expected_sha = str(result.get("asset_sha256") or "")
+        if not asset_url or not expected_sha:
+            self._fallback_manual_update(result, "Release 缺少可用的下载地址或 SHA256 校验值")
+            return
+        paths = update_paths(sys.executable)
+        target = paths["target"]
+        payload = paths["payload"]
+        helper = paths["helper"]
+        log_path = paths["log"]
+        if not target.lower().endswith(".exe") or not os.path.isfile(target):
+            self._fallback_manual_update(result, "当前可执行文件路径异常")
+            return
+        try:
+            for stale in (payload, helper, log_path):
+                if os.path.exists(stale):
+                    os.remove(stale)
+            probe = target + ".update.probe"
+            with open(probe, "wb") as handle:
+                handle.write(b"probe")
+            os.remove(probe)
+        except OSError as exc:
+            self._fallback_manual_update(
+                result, f"程序目录不可写或存在未完成的更新文件（{exc}）")
+            return
+
+        self._update_installing = True
+        self._cancel_update_check_timer()
+        try:
+            self.btn_check_update.configure(state="disabled", text="更新中...")
+        except Exception:
+            pass
+        tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
+        size = result.get("asset_size") or 0
+        size_note = f"（约 {size / (1024 * 1024):.1f}MB）" if size else ""
+        self._log(f"开始自动更新 {tag}{size_note}：正在下载并校验 SHA256...")
+        if result.get("tls_fallback"):
+            self._log("提示：版本信息通过证书降级读取；更新包仍会强制校验 SHA256")
+
+        progress_state = {"last": -1}
+
+        def _progress(done, total):
+            if total <= 0:
+                return
+            pct = int(done * 100 / total)
+            if pct >= progress_state["last"] + 25:
+                progress_state["last"] = pct
+                text = f"更新下载中… {min(99, pct)}%"
+                self._post_to_ui(lambda m=text: self._log(m))
+
+        def _run():
+            try:
+                download = download_update_asset(
+                    asset_url, payload, expected_sha, progress_cb=_progress)
+                if not download.get("ok"):
+                    raise RuntimeError(download.get("error") or "更新包下载失败")
+                shutil.copy2(payload, helper)
+                digest = hashlib.sha256()
+                with open(helper, "rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() != download.get("sha256"):
+                    raise RuntimeError("更新辅助文件校验失败")
+                info = dict(result)
+                info["asset_sha256"] = download.get("sha256")
+                info["download_tls_fallback"] = bool(download.get("tls_fallback"))
+                self._post_to_ui(
+                    lambda: self._handle_update_prepared(info, paths))
+            except Exception as exc:
+                error = str(exc)
+                self._post_to_ui(
+                    lambda: self._handle_update_install_error(result, error))
+
+        threading.Thread(
+            target=_run, daemon=True, name="AUST-update-install").start()
+
+    def _handle_update_install_error(self, result, error):
+        if self._quitting:
+            return
+        paths = update_paths(sys.executable)
+        self._cleanup_update_temp(paths)
+        self._fallback_manual_update(result, error)
+        self._schedule_auto_update_check()
+
+    def _handle_update_prepared(self, result, paths):
+        if self._quitting:
+            self._cleanup_update_temp(paths)
+            return
+        if result.get("download_tls_fallback"):
+            self._log(
+                "注意：更新包下载时 HTTPS 证书校验失败，已降级下载并通过 SHA256 校验")
+        target = paths["target"]
+        helper = paths["helper"]
+        payload = paths["payload"]
+        expected_sha = str(result.get("asset_sha256") or "")
+        command = [
+            helper,
+            "--apply-update",
+            "--update-old-pid", str(os.getpid()),
+            "--update-target", target,
+            "--update-payload", payload,
+            "--update-sha256", expected_sha,
+        ]
+        try:
+            subprocess.Popen(
+                command, cwd=os.path.dirname(target), close_fds=True)
+        except Exception as exc:
+            self._handle_update_install_error(
+                result, f"启动更新辅助程序失败：{exc}")
+            return
+        self._log(
+            "更新包下载与校验完成，更新辅助程序已启动；"
+            "正在退出旧版本以完成替换...")
+        self._log(
+            "替换成功后会自动启动新版本；config.json 与账号配置保留，"
+            f"旧版备份为 {os.path.basename(paths['backup'])}")
+        self._quitting = True
+        self._cancel_update_check_timer()
+        self._cancel_pending_update_prompt()
+        try:
+            self.after(180, self.destroy)
+        except Exception:
+            self.destroy()
 
     def _center_window(self):
         if center_window_native(self, offset_y=0):
