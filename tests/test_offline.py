@@ -371,6 +371,28 @@ class LoginProtocolTests(unittest.TestCase):
         self.assertIn("page_index=I", fake.urls[0])
         self.assertNotIn("DDDDD", fake.urls[0])
 
+    def test_detect_campus_portal_uses_config_then_root_fallback(self):
+        old_fetch = login.fetch_portal_context
+        old_root = login.portal_reachable
+        calls = []
+        try:
+            login.fetch_portal_context = lambda server, timeout=5: {"program_index": "P"}
+            login.portal_reachable = lambda server, timeout=4: calls.append("root") or True
+            self.assertTrue(login.detect_campus_portal("10.255.0.19"))
+            self.assertEqual(calls, [])
+
+            login.fetch_portal_context = lambda server, timeout=5: None
+            login.portal_reachable = lambda server, timeout=4: calls.append("root") or True
+            self.assertTrue(login.detect_campus_portal("10.255.0.19"))
+            self.assertEqual(calls, ["root"])
+
+            login.portal_reachable = lambda server, timeout=4: False
+            self.assertFalse(login.detect_campus_portal("10.255.0.19"))
+            self.assertFalse(login.detect_campus_portal(""))
+        finally:
+            login.fetch_portal_context = old_fetch
+            login.portal_reachable = old_root
+
     def test_check_portal_online_requires_campus_portal_context(self):
         old_session = login._session
         old_fetch = login.fetch_portal_context

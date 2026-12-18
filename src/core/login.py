@@ -422,6 +422,27 @@ def fetch_portal_context(server: str, timeout: int = 5):
         return None
 
 
+def detect_campus_portal(server: str, timeout: float = 1.5) -> bool:
+    """只读判断当前是否接入 AUST 校园网门户（绝不发送登录请求）。
+
+    先尝试读取 ePortal 页面配置（能区分 AUST 门户），失败后再探测门户根路径；
+    外网可用但 10.255.0.19 不可达时返回 False，用于区分“已连外网”与
+    “已连接校园网”。
+    """
+    server = str(server or "").strip()
+    if not server:
+        return False
+    try:
+        if fetch_portal_context(server, timeout=timeout):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(portal_reachable(server, timeout=timeout))
+    except Exception:
+        return False
+
+
 def check_portal_online(server: str, timeout: int = 4) -> dict:
     """
     只读查询校内认证状态（/drcom/chkstatus），不会发送账号密码，也不会触发登录。

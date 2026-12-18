@@ -19,7 +19,7 @@ from tkinter import messagebox
 from core.login import (
     build_login_url, send_login_request, send_logout_request,
     set_auto_start, is_auto_start_enabled, is_auto_start_silent, mask_url,
-    check_portal_online,
+    check_portal_online, detect_campus_portal,
 )
 from core.config import load_config, save_config, ISP_LABELS
 from core.updater import (
@@ -1240,9 +1240,11 @@ class MainWindow(ctk.CTk):
                 self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
             return
         campus_hint = self._logs_indicate_campus_portal(logs)
-        self._apply_network_state(logged_in, logs)
+        self._apply_network_state(
+            logged_in, logs,
+            non_campus=self._logs_indicate_non_campus(logs))
         if logged_in:
-            self._log("启动检测：当前已在线，跳过自动登录")
+            self._log("启动检测：已确认在校园网且在线，跳过自动登录")
             if self._monitor_is_active():
                 self._monitor_failures = 0
                 self._monitor_ghost_streak = 0
@@ -1270,16 +1272,20 @@ class MainWindow(ctk.CTk):
         返回 (logged_in, logs)。
         """
         cfg = load_config()
+        server = cfg.get("server", "")
         if cfg.get("isp") == "student_free":
-            status = check_portal_online(cfg.get("server", ""))
+            status = check_portal_online(server)
             logs = ["校内免费资源模式：查询校内认证状态（chkstatus）"]
             if status.get("online") is True:
                 logs.append("  chkstatus → 已在线")
+                logs.append("  校园门户可达 → 已确认在校园网")
                 return True, logs
             if status.get("online") is False:
                 logs.append(f"  chkstatus → 未在线（result={status.get('result')}）")
             else:
                 logs.append(f"  chkstatus → 无法确认：{status.get('error', '')}")
+            if status.get("campus") is False:
+                logs.append("  未检测到校园网门户（当前可能不是校园网）")
             return False, logs
 
         portal_keywords = [
@@ -1294,6 +1300,7 @@ class MainWindow(ctk.CTk):
         ]
 
         logs = []
+        saw_campus_hijack = False
         for url in test_urls:
             ok, content = _fetch_http_bounded(url, timeout=4, hard_timeout=5)
             if not ok:
@@ -1304,21 +1311,34 @@ class MainWindow(ctk.CTk):
             if any(kw in content for kw in portal_keywords):
                 strong = any(
                     kw in content for kw in ("10.255.0.19", "Dr.COM"))
+                saw_campus_hijack = True
                 logs.append(
                     f"  {url} → 被劫持到{'校园网' if strong else ''}门户页")
                 continue
 
             logs.append(f"  {url} → 可访问")
-            return True, logs
+            # 外网可访问不等于已登录校园网：必须确认当前确实接入了
+            # AUST 门户（10.255.0.19），否则可能只是家庭 Wi-Fi/热点。
+            if detect_campus_portal(server, timeout=1.5):
+                logs.append("  校园门户可达 → 已确认在校园网")
+                return True, logs
+            logs.append(
+                "  外网可访问，但未检测到校园网门户（当前可能不是校园网）")
+            return False, logs
 
+        if not saw_campus_hijack:
+            logs.append("  未检测到校园网门户（当前可能不是校园网）")
         return False, logs
 
-    def _apply_network_state(self, logged_in: bool, logs: list):
+    def _apply_network_state(self, logged_in: bool, logs: list,
+                             non_campus: bool = False):
         """在 UI 线程应用网络检测结果（只更新状态和日志，不碰按钮）"""
         try:
             free_mode = load_config().get("isp") == "student_free"
         except Exception:
             free_mode = False
+        non_campus = bool(
+            non_campus or self._logs_indicate_non_campus(logs))
         for line in logs:
             self._log(line)
         if logged_in:
@@ -1329,6 +1349,11 @@ class MainWindow(ctk.CTk):
             self.lbl_last.configure(text=datetime.datetime.now().strftime("%H:%M"))
             self._log("→ 校内认证在线，免费资源已连接" if free_mode
                       else "→ 外网正常，校园网已连接")
+        elif non_campus:
+            self._is_logged_in = False
+            self._connection_state = "offline"
+            self._set_status("未连接校园网", "gray")
+            self._log("→ 未检测到校园网门户，当前可能不是校园网")
         else:
             self._is_logged_in = False
             self._connection_state = "offline"
@@ -2406,6 +2431,17 @@ class MainWindow(ctk.CTk):
             "被劫持到校园网门户页", "10.255.0.19", "Dr.COM",
             "教职工请选择", "学生请选择", "运营商出口登录",
             "chkstatus → 已在线", "chkstatus → 未在线",
+        )
+        for line in logs or []:
+            if any(keyword in line for keyword in keywords):
+                return True
+        return False
+
+    def _logs_indicate_non_campus(self, logs):
+        """探测日志是否明确表明当前不在校园网（连的是其他网络）。"""
+        keywords = (
+            "未检测到校园网门户",
+            "当前可能不是校园网",
         )
         for line in logs or []:
             if any(keyword in line for keyword in keywords):
