@@ -3,6 +3,7 @@
 """
 
 import os
+import re
 import sys
 import hashlib
 import shutil
@@ -946,27 +947,23 @@ class MainWindow(ctk.CTk):
     def _show_update_prompt(self, result):
         tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
         latest = str(result.get("latest") or tag.lstrip("vV"))
-        notes = str(result.get("release_notes") or "").strip()
-        if len(notes) > 600:
-            notes = notes[:600].rstrip() + "\n…"
+        notes = self._short_update_notes(result.get("release_notes"))
         can_auto = bool(
             getattr(sys, "frozen", False)
             and result.get("asset_url")
             and result.get("asset_sha256"))
         message = f"当前版本：v{APP_VERSION}\n最新版本：{latest}"
         if notes:
-            message += f"\n\n{notes}"
+            message += f"\n\n更新内容：\n{notes}"
         if can_auto:
-            yes_line = (
-                "是：立即下载并自动更新（退出旧版 → 备份替换 → 重启；"
-                "保留 config.json，替换/启动失败自动恢复旧版）")
+            yes_line = "是：立即下载并自动更新（保留配置，失败自动回滚）"
         elif getattr(sys, "frozen", False):
-            yes_line = "是：打开 GitHub 下载页面（当前 Release 缺少自动更新校验信息）"
+            yes_line = "是：打开发布页手动下载（缺少自动更新校验信息）"
         else:
-            yes_line = "是：打开 GitHub 下载页面（源码运行，无法自动替换）"
+            yes_line = "是：打开发布页手动下载（源码运行，无法自动替换）"
         message += (
             f"\n\n{yes_line}\n"
-            "否：跳过此版本（不再自动提醒）\n"
+            "否：跳过此版本\n"
             "取消：稍后提醒")
         choice = messagebox.askyesnocancel("发现新版本", message, parent=self)
         if choice is True:
@@ -984,6 +981,40 @@ class MainWindow(ctk.CTk):
             self._log(f"已跳过新版本 {tag}（手动检查时仍会提示）")
         else:
             self._log(f"已稍后提醒新版本 {tag}")
+
+    @staticmethod
+    def _short_update_notes(notes):
+        """更新弹窗只展示 3–4 条要点，完整说明留在发布页/CHANGELOG。"""
+        lines = str(notes or "").splitlines()
+        bullets = []
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("```"):
+                continue
+            if "http://" in line or "https://" in line:
+                continue
+            if line.startswith(("- ", "* ", "• ")):
+                text = line[2:].strip()
+            elif re.match(r"^\d+[.、)]\s*", line):
+                text = re.sub(r"^\d+[.、)]\s*", "", line)
+            else:
+                continue
+            text = text.replace("**", "").replace("`", "").strip()
+            if len(text) >= 4:
+                bullets.append(text)
+            if len(bullets) >= 4:
+                break
+        if bullets:
+            out = "\n".join(f"• {item}" for item in bullets)
+            if len(out) > 360:
+                out = out[:357].rstrip() + "…"
+            return out
+        plain = " ".join(
+            line.strip() for line in lines
+            if line.strip() and not line.strip().startswith("#")
+            and "http://" not in line and "https://" not in line)
+        plain = plain.replace("**", "").replace("`", "")
+        return plain[:220].rstrip() + ("…" if len(plain) > 220 else "")
 
     def _open_release_page(self, result):
         tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
@@ -1012,6 +1043,7 @@ class MainWindow(ctk.CTk):
     def _fallback_manual_update(self, result, reason):
         self._update_installing = False
         self._restore_update_button()
+        self._hide_update_banner()
         reason = self._friendly_update_reason(reason)
         url = self._manual_download_url(result)
         self._log(f"无法自动更新：{reason}；可改为手动下载")
@@ -1056,6 +1088,27 @@ class MainWindow(ctk.CTk):
             self._log(f"打开浏览器失败，请手动下载：{url}")
         return opened
 
+    def _show_update_banner(self, text):
+        """在主导航下方显示醒目的更新状态条（跨所有页签可见）。"""
+        try:
+            self._update_banner_label.configure(text=text)
+            if not self._update_banner.winfo_ismapped():
+                self._update_banner.pack(
+                    fill="x", pady=(0, 8), before=self._tab_host)
+            self.title("AUST 校园网自动登录 — 正在更新中…")
+            self.update_idletasks()
+        except Exception:
+            pass
+
+    def _hide_update_banner(self):
+        try:
+            if self._update_banner.winfo_ismapped():
+                self._update_banner.pack_forget()
+            self.title("AUST 校园网自动登录")
+            self.update_idletasks()
+        except Exception:
+            pass
+
     def _begin_auto_update(self, result):
         """Download, verify, prepare helper, then exit so it can replace the exe."""
         if self._quitting or self._update_installing:
@@ -1098,16 +1151,25 @@ class MainWindow(ctk.CTk):
         tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
         size = result.get("asset_size") or 0
         size_note = f"（约 {size / (1024 * 1024):.1f}MB）" if size else ""
+        self._show_update_banner(
+            f"↻ 正在更新中 · 正在下载新版本 {tag}…，请勿关闭程序")
         self._log(f"开始自动更新 {tag}{size_note}：正在下载并校验 SHA256...")
         if result.get("tls_fallback"):
             self._log("提示：版本信息通过证书降级读取；更新包仍会强制校验 SHA256")
 
-        progress_state = {"last": -1}
+        progress_state = {"last": -1, "banner": -1}
 
         def _progress(done, total):
             if total <= 0:
                 return
             pct = int(done * 100 / total)
+            if pct >= progress_state["banner"]:
+                progress_state["banner"] = pct
+                banner_text = (
+                    f"↻ 正在更新中 · 正在下载新版本 {tag}"
+                    f"（{min(99, pct)}%），请勿关闭程序")
+                self._post_to_ui(
+                    lambda m=banner_text: self._show_update_banner(m))
             if pct >= progress_state["last"] + 25:
                 progress_state["last"] = pct
                 text = f"更新下载中… {min(99, pct)}%"
@@ -1124,6 +1186,9 @@ class MainWindow(ctk.CTk):
                     allowed_prefixes=allowed)
                 if not download.get("ok"):
                     raise RuntimeError(download.get("error") or "更新包下载失败")
+                self._post_to_ui(
+                    lambda: self._show_update_banner(
+                        f"↻ 正在更新中 · 正在校验并准备新版本 {tag}…，请勿关闭程序"))
                 shutil.copy2(payload, helper)
                 digest = hashlib.sha256()
                 with open(helper, "rb") as handle:
@@ -1156,6 +1221,9 @@ class MainWindow(ctk.CTk):
         if self._quitting:
             self._cleanup_update_temp(paths)
             return
+        tag = str(result.get("tag") or f"v{result.get('latest', '?')}")
+        self._show_update_banner(
+            f"↻ 正在更新中 · 即将退出并替换为新版本 {tag}，请稍候…")
         if result.get("download_tls_fallback"):
             self._log(
                 "注意：更新包下载时 HTTPS 证书校验失败，已降级下载并通过 SHA256 校验")
@@ -1572,6 +1640,16 @@ class MainWindow(ctk.CTk):
             width=92, height=44, shape="slant", variant="outline", font_size=12,
             command=self._toggle_theme)
         self.btn_theme.pack(side="right")
+
+        # ---- global update banner (hidden unless an update is running) ----
+        self._update_banner = ctk.CTkFrame(
+            shell, fg_color=("#f7e8c8", "#2c2417"), corner_radius=2,
+            border_width=1, border_color=("#b38a4d", "#d8b67e"))
+        self._update_banner_label = ctk.CTkLabel(
+            self._update_banner, text="", anchor="w", justify="left",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=("#5c3f0d", "#ffe0a3"), wraplength=560)
+        self._update_banner_label.pack(fill="x", padx=12, pady=8)
 
         # ---- content surface ----
         self._tab_host = ctk.CTkFrame(
