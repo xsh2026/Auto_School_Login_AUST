@@ -891,6 +891,137 @@ class UpdateDownloadTests(unittest.TestCase):
         self.assertIn("允许范围", result["error"])
         self.assertEqual(calls, [])
 
+    def test_download_resumes_after_incomplete_read(self):
+        content = b"resume-payload-" * 2000
+        sha = hashlib.sha256(content).hexdigest()
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        cut = len(content) // 2
+        calls = []
+
+        class FirstResponse:
+            status_code = 200
+            headers = {"Content-Length": str(len(content))}
+
+            def iter_content(self, chunk_size=65536):
+                yield content[:cut]
+                raise requests.exceptions.ChunkedEncodingError(
+                    "('Connection broken: IncompleteRead(%d bytes read, "
+                    "%d more expected)', IncompleteRead(...))" % (
+                        cut, len(content) - cut))
+
+            def close(self):
+                pass
+
+        class ResumeResponse:
+            status_code = 206
+            headers = {
+                "Content-Length": str(len(content) - cut),
+                "Content-Range": f"bytes {cut}-{len(content) - 1}/{len(content)}",
+            }
+
+            def iter_content(self, chunk_size=65536):
+                yield content[cut:]
+
+            def close(self):
+                pass
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            return FirstResponse() if len(calls) == 1 else ResumeResponse()
+
+        old_get = updater.requests.get
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(
+                url, dest, sha, max_attempts=3, retry_delay=0)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["attempts"], 2)
+            self.assertEqual(Path(dest).read_bytes(), content)
+            self.assertFalse(os.path.exists(dest + ".part"))
+        self.assertEqual(calls[0][1]["headers"].get("Range"), None)
+        self.assertEqual(
+            calls[1][1]["headers"].get("Range"), f"bytes={cut}-")
+
+    def test_download_retries_with_full_restart_when_range_ignored(self):
+        content = b"restart-payload-" * 1500
+        sha = hashlib.sha256(content).hexdigest()
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        calls = []
+
+        class BrokenResponse:
+            status_code = 200
+            headers = {"Content-Length": str(len(content))}
+
+            def iter_content(self, chunk_size=65536):
+                yield content[:3000]
+                raise requests.exceptions.ConnectionError(
+                    "Connection aborted: IncompleteRead(3000 bytes read)")
+
+            def close(self):
+                pass
+
+        def fake_get(url, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return BrokenResponse()
+            return self.FakeStreamResponse([content])
+
+        old_get = updater.requests.get
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(
+                url, dest, sha, max_attempts=2, retry_delay=0)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(dest).read_bytes(), content)
+            self.assertFalse(os.path.exists(dest + ".part"))
+        self.assertEqual(calls[1]["headers"].get("Range"), "bytes=3000-")
+
+    def test_download_incomplete_after_retries_is_friendly(self):
+        content = b"broken-payload" * 1000
+        sha = hashlib.sha256(content).hexdigest()
+        url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
+               "releases/download/v9.9.9/AUST.exe")
+        calls = []
+
+        class BrokenResponse:
+            status_code = 200
+            headers = {"Content-Length": str(len(content))}
+
+            def iter_content(self, chunk_size=65536):
+                yield content[:100]
+                raise requests.exceptions.ChunkedEncodingError(
+                    "('Connection broken: IncompleteRead(100 bytes read, "
+                    "1000 more expected)', IncompleteRead(...))")
+
+            def close(self):
+                pass
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            return BrokenResponse()
+
+        old_get = updater.requests.get
+        updater.requests.get = fake_get
+        self.addCleanup(lambda: setattr(updater.requests, "get", old_get))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "AUST.exe.update.payload")
+            result = updater.download_update_asset(
+                url, dest, sha, max_attempts=3, retry_delay=0)
+            self.assertFalse(result["ok"])
+            self.assertIn("下载中断", result["error"])
+            self.assertNotIn("IncompleteRead", result["error"])
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            calls[1][1]["headers"].get("Range"), "bytes=100-")
+
     def test_download_aborts_on_very_slow_speed(self):
         url = ("https://github.com/xsh2026/Auto_School_Login_AUST/"
                "releases/download/v9.9.9/AUST.exe")

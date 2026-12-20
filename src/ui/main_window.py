@@ -1012,19 +1012,49 @@ class MainWindow(ctk.CTk):
     def _fallback_manual_update(self, result, reason):
         self._update_installing = False
         self._restore_update_button()
+        reason = self._friendly_update_reason(reason)
+        url = self._manual_download_url(result)
         self._log(f"无法自动更新：{reason}；可改为手动下载")
         if self._quitting:
             return
         try:
             choice = messagebox.askyesno(
-                "自动更新",
+                "自动更新失败",
                 f"自动更新未完成：\n\n{reason}\n\n"
-                "是否打开 GitHub 下载页面手动更新？",
+                f"是否改为手动下载？\n浏览器将直接下载最新安装包：\n{url}",
                 parent=self)
         except Exception:
             choice = False
         if choice:
-            self._open_release_page(result)
+            self._open_manual_download(result)
+
+    @staticmethod
+    def _friendly_update_reason(reason):
+        text = str(reason or "未知错误").strip()
+        markers = (
+            "IncompleteRead", "Connection broken", "ChunkedEncodingError",
+            "Connection aborted", "Connection reset", "RemoteDisconnected",
+        )
+        if any(marker in text for marker in markers):
+            return "下载中断：网络连接不稳定，更新包未完整下载"
+        return (text or "未知错误")[:400]
+
+    @staticmethod
+    def _manual_download_url(result):
+        return str(
+            result.get("asset_url") or result.get("release_url") or RELEASES_PAGE)
+
+    def _open_manual_download(self, result):
+        url = self._manual_download_url(result)
+        try:
+            opened = bool(webbrowser.open(url))
+        except Exception:
+            opened = False
+        if opened:
+            self._log(f"已打开手动下载：{url}")
+        else:
+            self._log(f"打开浏览器失败，请手动下载：{url}")
+        return opened
 
     def _begin_auto_update(self, result):
         """Download, verify, prepare helper, then exit so it can replace the exe."""
@@ -1655,7 +1685,7 @@ class MainWindow(ctk.CTk):
             text_color=_PALETTE["metal"]).pack(side="left", padx=(0, 6))
         ctk.CTkLabel(
             log_head, text="运行日志", anchor="w",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(size=13, weight="bold"),
             text_color=_PALETTE["text"]).pack(side="left")
         log_pulse = HudPulse(
             log_head, colors=self._raw, theme_getter=lambda: self._theme,
@@ -1671,9 +1701,9 @@ class MainWindow(ctk.CTk):
             wrap, height=170, corner_radius=2, border_width=1,
             border_color=_PALETTE["console_border"],
             fg_color=_PALETTE["console_bg"], text_color=_PALETTE["console_text"],
-            scrollbar_button_color=_PALETTE["scroll"],
-            scrollbar_button_hover_color=_PALETTE["scroll_hover"],
-            font=ctk.CTkFont(family="Consolas", size=11))
+        scrollbar_button_color=_PALETTE["scroll"],
+        scrollbar_button_hover_color=_PALETTE["scroll_hover"],
+        font=ctk.CTkFont(family="Consolas", size=14))
         self.log_text.pack(fill="both", expand=True)
         self._log("程序已启动，请先配置账号信息。")
 

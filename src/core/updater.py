@@ -6,6 +6,7 @@ GitHub Releases 版本检查与更新包下载。
 """
 
 import hashlib
+import http.client
 import os
 import re
 import time
@@ -25,6 +26,8 @@ MAX_UPDATE_ASSET_BYTES = 256 * 1024 * 1024
 DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 20 * 60
 DOWNLOAD_MIN_SPEED_BPS = 40 * 1024
 DOWNLOAD_SPEED_GRACE_SECONDS = 60
+DOWNLOAD_MAX_ATTEMPTS = 4
+DOWNLOAD_RETRY_DELAY_SECONDS = 1.2
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 UPDATE_CHECK_RETRIES = 2
 UPDATE_CHECK_RETRY_DELAY = 0.4
@@ -367,12 +370,45 @@ def check_for_update(current_version, feed_url="", timeout=8):
     return result
 
 
+def _parse_content_range(value):
+    """Parse 'bytes 100-199/200' into (start, total); total may be 0."""
+    match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", str(value or "").strip())
+    if not match:
+        return 0, 0
+    total = 0 if match.group(3) == "*" else int(match.group(3))
+    return int(match.group(1)), total
+
+
+def _is_retryable_download_error(exc):
+    """网络中断/半截读取可断点续传重试；校验、超时、磁盘等错误不重试。"""
+    if isinstance(exc, TimeoutError):
+        return False
+    if isinstance(exc, (requests.exceptions.RequestException,
+                        http.client.IncompleteRead, ConnectionError)):
+        return True
+    text = str(exc or "")
+    return any(marker in text for marker in (
+        "IncompleteRead", "Connection broken", "Connection aborted",
+        "Connection reset", "ConnectionResetError", "RemoteDisconnected",
+        "Read timed out", "ChunkedEncodingError"))
+
+
+def _friendly_download_error(exc):
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "下载超时：网络较慢或连接中断"
+    if _is_retryable_download_error(exc):
+        return "下载中断：网络连接不稳定，更新包未完整下载"
+    return str(exc or "下载失败")
+
+
 def download_update_asset(asset_url, dest_path, expected_sha256, timeout=60,
                           progress_cb=None, chunk_size=64 * 1024,
                           allow_tls_fallback=True, allowed_prefixes=None,
                           total_timeout=DOWNLOAD_TOTAL_TIMEOUT_SECONDS,
                           min_speed_bps=DOWNLOAD_MIN_SPEED_BPS,
-                          speed_grace_seconds=DOWNLOAD_SPEED_GRACE_SECONDS):
+                          speed_grace_seconds=DOWNLOAD_SPEED_GRACE_SECONDS,
+                          max_attempts=DOWNLOAD_MAX_ATTEMPTS,
+                          retry_delay=DOWNLOAD_RETRY_DELAY_SECONDS):
     """Download a release asset to dest_path and verify its SHA256.
 
     The download URL must point at this repository's GitHub Release assets and
@@ -408,81 +444,150 @@ def download_update_asset(asset_url, dest_path, expected_sha256, timeout=60,
         "Accept": "application/octet-stream",
         "User-Agent": "AUST-School-Login-Updater",
     }
-    response = None
-    tls_fallback = False
     started = time.monotonic()
-    try:
-        try:
-            response = requests.get(
-                url, headers=headers, timeout=timeout, stream=True, verify=True)
-        except requests.exceptions.SSLError:
-            if not allow_tls_fallback:
-                return {"ok": False, "error": "下载时 HTTPS 证书校验失败"}
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                response = requests.get(
-                    url, headers=headers, timeout=timeout, stream=True,
-                    verify=False)
-            tls_fallback = True
+    tls_fallback = False
+    attempts = max(1, int(max_attempts or 1))
 
-        status = getattr(response, "status_code", 0)
-        if status != 200:
-            return {"ok": False, "error": f"下载失败：GitHub 返回 HTTP {status}"}
-        try:
-            total = int((getattr(response, "headers", {}) or {}).get(
-                "Content-Length") or 0)
-        except (TypeError, ValueError):
-            total = 0
-
-        digest = hashlib.sha256()
-        size = 0
-        with open(part_path, "wb") as output:
-            for chunk in response.iter_content(chunk_size=chunk_size):
-                if not chunk:
-                    continue
-                size += len(chunk)
-                if size > MAX_UPDATE_ASSET_BYTES:
-                    raise ValueError("更新包超过允许大小")
-                digest.update(chunk)
-                output.write(chunk)
-                if progress_cb is not None:
-                    try:
-                        progress_cb(size, total)
-                    except Exception:
-                        pass
-                elapsed = max(0.001, time.monotonic() - started)
-                if total_timeout and elapsed > float(total_timeout):
-                    raise TimeoutError(
-                        f"下载超时（超过 {int(float(total_timeout))} 秒），已中止自动更新")
-                if (min_speed_bps and speed_grace_seconds is not None
-                        and elapsed >= float(speed_grace_seconds)
-                        and (size / elapsed) < float(min_speed_bps)):
-                    raise TimeoutError(
-                        f"下载速度过慢（约 {size / elapsed / 1024:.1f} KB/s），"
-                        "已中止自动更新")
-
-        actual = digest.hexdigest()
-        if actual != expected:
-            raise ValueError(
-                f"SHA256 校验失败（期望 {expected[:12]}…，实际 {actual[:12]}…）")
-        os.replace(part_path, dest_path)
-        return {
-            "ok": True,
-            "path": dest_path,
-            "sha256": actual,
-            "size": size,
-            "tls_fallback": tls_fallback,
-        }
-    except Exception as exc:
+    def _cleanup_part():
         try:
             if os.path.exists(part_path):
                 os.remove(part_path)
         except OSError:
             pass
-        return {"ok": False, "error": str(exc)}
-    finally:
-        if response is not None:
+
+    for attempt in range(attempts):
+        response = None
+        try:
+            resume_from = 0
             try:
-                response.close()
-            except Exception:
-                pass
+                if os.path.exists(part_path):
+                    resume_from = os.path.getsize(part_path)
+            except OSError:
+                resume_from = 0
+            attempt_headers = dict(headers)
+            if resume_from > 0:
+                attempt_headers["Range"] = f"bytes={resume_from}-"
+            try:
+                response = requests.get(
+                    url, headers=attempt_headers, timeout=timeout,
+                    stream=True, verify=True)
+            except requests.exceptions.SSLError:
+                if not allow_tls_fallback:
+                    raise ValueError("下载时 HTTPS 证书校验失败")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    response = requests.get(
+                        url, headers=attempt_headers, timeout=timeout,
+                        stream=True, verify=False)
+                tls_fallback = True
+
+            status = getattr(response, "status_code", 0)
+            if status not in (200, 206):
+                raise ValueError(f"下载失败：服务器返回 HTTP {status}")
+            response_headers = getattr(response, "headers", {}) or {}
+            content_range = str(response_headers.get("Content-Range") or "")
+            range_start, range_total = _parse_content_range(content_range)
+            if status == 206 and resume_from > 0:
+                if range_start != resume_from:
+                    raise ValueError("服务器返回了异常的断点续传范围")
+            if status == 200:
+                # 服务器不支持/忽略了 Range：从头重下
+                resume_from = 0
+
+            if resume_from > 0:
+                digest = hashlib.sha256()
+                try:
+                    with open(part_path, "rb") as existing:
+                        for block in iter(lambda: existing.read(1024 * 1024), b""):
+                            digest.update(block)
+                except OSError:
+                    _cleanup_part()
+                    resume_from = 0
+                    digest = hashlib.sha256()
+                    mode = "wb"
+                else:
+                    mode = "ab"
+                size = resume_from
+            else:
+                digest = hashlib.sha256()
+                size = 0
+                mode = "wb"
+
+            try:
+                content_length = int(response_headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                content_length = 0
+            if status == 206:
+                total = range_total or (resume_from + content_length)
+            else:
+                total = content_length
+
+            with open(part_path, mode) as output:
+                for chunk in response.iter_content(chunk_size=chunk_size):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_UPDATE_ASSET_BYTES:
+                        raise ValueError("更新包超过允许大小")
+                    digest.update(chunk)
+                    output.write(chunk)
+                    if progress_cb is not None:
+                        try:
+                            progress_cb(size, total)
+                        except Exception:
+                            pass
+                    elapsed = max(0.001, time.monotonic() - started)
+                    if total_timeout and elapsed > float(total_timeout):
+                        raise TimeoutError(
+                            f"下载超时（超过 {int(float(total_timeout))} 秒），"
+                            "已中止自动更新")
+                    if (min_speed_bps and speed_grace_seconds is not None
+                            and elapsed >= float(speed_grace_seconds)
+                            and (size / elapsed) < float(min_speed_bps)):
+                        raise TimeoutError(
+                            f"下载速度过慢（约 {size / elapsed / 1024:.1f} KB/s），"
+                            "已中止自动更新")
+
+            actual = digest.hexdigest()
+            if actual != expected:
+                raise ValueError(
+                    f"SHA256 校验失败（期望 {expected[:12]}…，实际 {actual[:12]}…）")
+            os.replace(part_path, dest_path)
+            return {
+                "ok": True,
+                "path": dest_path,
+                "sha256": actual,
+                "size": size,
+                "tls_fallback": tls_fallback,
+                "attempts": attempt + 1,
+            }
+        except Exception as exc:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                response = None
+            if not _is_retryable_download_error(exc):
+                _cleanup_part()
+                return {"ok": False, "error": _friendly_download_error(exc)}
+            if attempt + 1 >= attempts:
+                _cleanup_part()
+                friendly = _friendly_download_error(exc)
+                if "下载中断" in friendly:
+                    friendly = (
+                        f"下载中断：网络连接不稳定，自动重试 "
+                        f"{attempts - 1} 次后仍未完成")
+                elif "下载超时" in friendly:
+                    friendly = (
+                        f"下载超时：网络较慢或连接中断（已重试 "
+                        f"{attempts - 1} 次）")
+                return {"ok": False, "error": friendly}
+            if retry_delay:
+                time.sleep(float(retry_delay))
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
