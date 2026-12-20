@@ -44,8 +44,10 @@ _PROBE_POOL = concurrent.futures.ThreadPoolExecutor(
 _AUTO_RETRY_LIMIT = 5
 _AUTO_RETRY_DELAY_MS = 20000
 _AUTO_RETRY_FIRST_DELAY_MS = 8000
-# 开机后网络/Wi-Fi/DHCP/门户可能尚未就绪：启动探测失败时短暂等待重试
-_STARTUP_RETRY_DELAYS_MS = (3000, 5000, 8000, 12000, 20000, 30000)
+# 开机后网络/Wi-Fi/DHCP/门户可能尚未就绪（尤其机械盘/杀软拖慢启动）：
+# 启动探测失败时逐步拉长间隔重试，最多约 9 分钟。
+_STARTUP_RETRY_DELAYS_MS = (
+    5000, 10000, 15000, 30000, 45000, 60000, 90000, 120000, 180000)
 # 后台监测自动登录首次失败后更快重试一次
 _MONITOR_LOGIN_FIRST_RETRY_MS = 5000
 
@@ -376,7 +378,8 @@ class MainWindow(ctk.CTk):
             visible = False
         if visible:
             self.after(100, self._start_hud_fx)
-        self.after(360, self._begin_network_checks)
+        # 后台开机启动时先给系统和网络栈一点热身时间，再开始首次探测
+        self.after(1500, self._begin_network_checks)
 
     def _on_window_close(self):
         """关闭窗口：按配置最小化到托盘，或在后台监测时询问用户。"""
