@@ -192,8 +192,8 @@ class MainWindow(ctk.CTk):
         self.bind("<Unmap>", self._on_window_unmap, add="+")
         self.bind("<Map>", self._on_window_map, add="+")
         self._set_window_icon()
-        self.geometry("600x620")
-        self.minsize(560, 580)
+        self.geometry("600x660")
+        self.minsize(560, 600)
 
         self._is_logged_in = False
         self._diag_mode = False  # 诊断模式开关
@@ -1439,21 +1439,21 @@ class MainWindow(ctk.CTk):
         nav = ctk.CTkFrame(shell, fg_color=_PALETTE["bg"])
         nav.pack(fill="x", pady=(0, 8))
         self.tab_buttons = {}
-        tab_widths = {"登录": 96, "配置": 96, "断网诊断": 112, "联机增强": 112}
+        tab_widths = {"登录": 100, "配置": 100, "断网诊断": 116, "联机增强": 116}
         for name, index in (("登录", "01"), ("配置", "02"),
                             ("断网诊断", "03"), ("联机增强", "04")):
             button = HudButton(
                 nav, colors=self._raw, bg_key="bg",
                 text=f"{index} / {name}", width=tab_widths[name],
-                height=38,
-                shape="tab", variant="tab", font_size=11,
+                height=44,
+                shape="tab", variant="tab", font_size=12,
                 command=lambda value=name: self._select_tab(value))
             button.pack(side="left", padx=(0, 6))
             self.tab_buttons[name] = button
         self.btn_theme = HudButton(
             nav, colors=self._raw, bg_key="bg",
             text=("☾ 深色" if self._theme == "light" else "☀ 暖白"),
-            width=88, height=36, shape="slant", variant="outline", font_size=11,
+            width=92, height=40, shape="slant", variant="outline", font_size=12,
             command=self._toggle_theme)
         self.btn_theme.pack(side="right")
 
@@ -1525,14 +1525,14 @@ class MainWindow(ctk.CTk):
         self.lbl_diag.pack(side="left", padx=(0, 6))
         self.btn_diag = HudButton(
             tool_row, colors=self._raw, bg_key="surface_2",
-            text="诊断", width=78, height=34, shape="mini", variant="ghost",
-            font_size=11,
+            text="诊断", width=88, height=40, shape="mini", variant="ghost",
+            font_size=12,
             command=self._toggle_diag_mode)
         self.btn_diag.pack(side="left", padx=(0, 6))
         self.btn_refresh = HudButton(
             tool_row, colors=self._raw, bg_key="surface_2",
-            text="刷新", width=62, height=34, shape="mini", variant="ghost",
-            font_size=11,
+            text="刷新", width=78, height=40, shape="mini", variant="ghost",
+            font_size=12,
             command=self._on_refresh)
         self.btn_refresh.pack(side="left")
 
@@ -1544,20 +1544,20 @@ class MainWindow(ctk.CTk):
 
         self.btn_login = HudButton(
             actions, colors=self._raw, bg_key="surface",
-            text="▸  一键登录", height=52, shape="chamfer", variant="primary",
-            font_size=14, cut=14, command=self._on_login)
+            text="▸  一键登录", height=64, shape="chamfer", variant="primary",
+            font_size=16, cut=16, command=self._on_login)
         self.btn_login.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
         self.btn_logout = HudButton(
             actions, colors=self._raw, bg_key="surface",
-            text="×  一键注销", height=52, shape="chamfer_alt", variant="danger",
-            font_size=14, cut=14, command=self._on_logout)
+            text="×  一键注销", height=64, shape="chamfer_alt", variant="danger",
+            font_size=16, cut=16, command=self._on_logout)
         self.btn_logout.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
         self.btn_reconnect = HudButton(
             wrap, colors=self._raw, bg_key="surface",
-            text="↻  强制重连", height=42, shape="slant", variant="outline",
-            font_size=12, cut=11, command=self._on_reconnect)
+            text="↻  强制重连", height=52, shape="slant", variant="outline",
+            font_size=13, cut=12, command=self._on_reconnect)
         self.btn_reconnect.pack(fill="x", pady=(0, 12))
 
         # ---- terminal log ----
@@ -1607,8 +1607,8 @@ class MainWindow(ctk.CTk):
             text_color=_PALETTE["faint"]).pack(side="left", padx=(10, 0), pady=(4, 0))
         self.btn_save = HudButton(
             head, colors=self._raw, bg_key="surface",
-            text="▣  保存配置", width=112, height=34, shape="chamfer",
-            variant="primary", font_size=11, command=self._on_save)
+            text="▣  保存配置", width=126, height=42, shape="chamfer",
+            variant="primary", font_size=12, command=self._on_save)
         self.btn_save.pack(side="right")
 
         form = ctk.CTkFrame(
@@ -1619,7 +1619,7 @@ class MainWindow(ctk.CTk):
 
         label_style = ctk.CTkFont(size=11)
         field_style = dict(
-            height=36, corner_radius=2, border_width=1,
+            height=40, corner_radius=2, border_width=1,
             fg_color=_PALETTE["field"], border_color=_PALETTE["field_border"],
             text_color=_PALETTE["text"], placeholder_text_color=_PALETTE["faint"],
             font=ctk.CTkFont(size=12))
@@ -1644,8 +1644,8 @@ class MainWindow(ctk.CTk):
         self.entry_pw.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
         self.btn_toggle_pw = HudButton(
             pw_frame, colors=self._raw, bg_key="surface_2",
-            text="显示", width=56, height=36, shape="mini", variant="ghost",
-            font_size=11,
+            text="显示", width=64, height=42, shape="mini", variant="ghost",
+            font_size=12,
             command=self._toggle_password)
         self.btn_toggle_pw.grid(row=0, column=1, padx=(6, 0))
 
@@ -1673,19 +1673,19 @@ class MainWindow(ctk.CTk):
         self.entry_server.bind("<KeyRelease>", lambda e: self._schedule_auto_save())
 
         switch_style = dict(
-            switch_width=34, switch_height=18, corner_radius=9,
+            switch_width=44, switch_height=22, corner_radius=11,
             fg_color=("#c9c1b2", "#333b46"),
             progress_color=("#8f6b32", "#d8b67e"),
             button_color=("#f8f4ec", "#f2eee6"),
             button_hover_color=("#ffffff", "#ffffff"),
-            text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=11))
+            text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=12))
         update_switch_style = dict(
-            switch_width=28, switch_height=16, corner_radius=8,
+            switch_width=38, switch_height=20, corner_radius=10,
             fg_color=("#c9c1b2", "#333b46"),
             progress_color=("#8f6b32", "#d8b67e"),
             button_color=("#f8f4ec", "#f2eee6"),
             button_hover_color=("#ffffff", "#ffffff"),
-            text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=9))
+            text_color=_PALETTE["text_soft"], font=ctk.CTkFont(size=10))
 
         self.switch_auto = ctk.CTkSwitch(
             form, text="开机自动启动本程序",
@@ -1719,7 +1719,7 @@ class MainWindow(ctk.CTk):
             text_color=_PALETTE["muted"]).pack(side="left", padx=(16, 4))
         self.entry_interval = ctk.CTkEntry(
             monitor_row, width=62, justify="center",
-            **{**field_style, "height": 30})
+            **{**field_style, "height": 34})
         self.entry_interval.pack(side="left")
         self.entry_interval.bind("<KeyRelease>", self._on_interval_changed)
         self.entry_interval.bind("<Return>", self._on_interval_commit)
@@ -1737,7 +1737,7 @@ class MainWindow(ctk.CTk):
                                    padx=14, pady=(2, 2))
 
         time_combo_style = dict(
-            height=30, width=84, corner_radius=2, border_width=1,
+            height=34, width=88, corner_radius=2, border_width=1,
             fg_color=_PALETTE["field"], border_color=_PALETTE["field_border"],
             button_color=_PALETTE["field"], button_hover_color=_PALETTE["ghost_hover"],
             dropdown_fg_color=_PALETTE["surface"],
@@ -1788,8 +1788,8 @@ class MainWindow(ctk.CTk):
             font=ctk.CTkFont(size=10), text_color=_PALETTE["faint"]).pack(side="left")
         self.btn_check_update = HudButton(
             footer, colors=self._raw, bg_key="surface",
-            text="检查更新", width=82, height=30, shape="mini",
-            variant="ghost", font_size=10,
+            text="检查更新", width=94, height=40, shape="mini",
+            variant="ghost", font_size=11,
             command=self._on_check_update_clicked)
         self.btn_check_update.pack(side="right")
         self.switch_update = ctk.CTkSwitch(
@@ -1823,14 +1823,14 @@ class MainWindow(ctk.CTk):
         actions.pack(side="right")
         self.btn_netdiag_copy = HudButton(
             actions, colors=self._raw, bg_key="surface",
-            text="复制报告", width=92, height=36, shape="mini",
-            variant="ghost", font_size=11,
+            text="复制报告", width=104, height=42, shape="mini",
+            variant="ghost", font_size=12,
             command=self._on_netdiag_copy)
         self.btn_netdiag_copy.pack(side="right", padx=(6, 0))
         self.btn_netdiag_run = HudButton(
             actions, colors=self._raw, bg_key="surface",
-            text="开始诊断", width=108, height=36, shape="chamfer",
-            variant="primary", cut=10, font_size=11,
+            text="开始诊断", width=120, height=42, shape="chamfer",
+            variant="primary", cut=10, font_size=12,
             command=self._on_netdiag_run)
         self.btn_netdiag_run.pack(side="right")
         self.btn_netdiag_copy.configure(state="disabled")
@@ -2065,14 +2065,14 @@ class MainWindow(ctk.CTk):
         actions.pack(side="right")
         self.btn_linkboost_toggle = HudButton(
             actions, colors=self._raw, bg_key="surface",
-            text="开启联机增强", width=128, height=36, shape="chamfer",
-            variant="ghost", cut=10, font_size=11,
+            text="开启联机增强", width=140, height=42, shape="chamfer",
+            variant="ghost", cut=10, font_size=12,
             command=self._on_linkboost_toggle)
         self.btn_linkboost_toggle.pack(side="right", padx=(6, 0))
         self.btn_linkboost_detect = HudButton(
             actions, colors=self._raw, bg_key="surface",
-            text="开始检测", width=104, height=36, shape="chamfer",
-            variant="primary", cut=10, font_size=11,
+            text="开始检测", width=112, height=42, shape="chamfer",
+            variant="primary", cut=10, font_size=12,
             command=self._on_linkboost_detect)
         self.btn_linkboost_detect.pack(side="right")
 
