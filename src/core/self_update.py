@@ -27,6 +27,7 @@ UPDATE_PAYLOAD_SUFFIX = ".update.payload"
 UPDATE_LOG_SUFFIX = ".update.log"
 UPDATE_BACKUP_SUFFIX = ".bak"
 MAX_WAIT_SECONDS = 90
+UPDATE_REPLACE_TIMEOUT = 10.0
 
 
 def update_paths(target_exe):
@@ -39,6 +40,15 @@ def update_paths(target_exe):
         "log": target + UPDATE_LOG_SUFFIX,
         "backup": target + UPDATE_BACKUP_SUFFIX,
     }
+
+
+def default_fallback_backup_path(target_exe):
+    """备份无法写到程序目录（如桌面权限受限）时的备用位置。"""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    name = os.path.basename(os.path.abspath(str(target_exe or "AUST.exe")))
+    return os.path.join(
+        os.path.abspath(base), "AUST_School_Login", "update_backups",
+        name + UPDATE_BACKUP_SUFFIX)
 
 
 def _hash_file(path):
@@ -162,9 +172,37 @@ def _replace_with_retry(src, dst, timeout=20.0, interval=0.25):
     raise last_error
 
 
+def _copy_backup(src, dst):
+    parent = os.path.dirname(dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        if os.path.exists(dst):
+            os.remove(dst)
+    except OSError:
+        pass
+    shutil.copy2(src, dst)
+    if os.path.getsize(dst) != os.path.getsize(src):
+        raise OSError("备份文件大小不一致")
+
+
+def _restore_backup(backup, target):
+    """优先移动备份回原路径；跨盘/移动失败时退回复制。"""
+    try:
+        _replace_with_retry(backup, target, timeout=UPDATE_REPLACE_TIMEOUT)
+    except OSError:
+        shutil.copy2(backup, target)
+        try:
+            os.remove(backup)
+        except OSError:
+            pass
+
+
 def apply_update_files(target_exe, payload_path, expected_sha256,
                        helper_exe=None, backup_path=None, log_path=None,
-                       launcher=None, settle_seconds=1.5):
+                       launcher=None, settle_seconds=1.5,
+                       fallback_backup_path=None,
+                       replace_timeout=UPDATE_REPLACE_TIMEOUT):
     """Back up target, replace it with payload, verify and launch it.
 
     On copy/verify/launch failure the old executable is restored from backup.
@@ -203,30 +241,68 @@ def apply_update_files(target_exe, payload_path, expected_sha256,
             f"更新包校验失败（期望 {expected[:12]}…，实际 {payload_sha[:12]}…）")
     _write_log(log, f"更新包校验通过：{payload} ({expected[:12]}…)")
 
+    # 备份是“尽力而为”：桌面/受控文件夹权限可能禁止写 .bak，
+    # 此时改存 LocalAppData；仍失败则继续更新（不能卡在备份这一步）。
+    backup_ok = False
+    backup_error = ""
     try:
-        if os.path.exists(backup):
-            os.remove(backup)
-        _replace_with_retry(target, backup)
+        _copy_backup(target, backup)
+        backup_ok = True
         _write_log(log, f"旧版已备份到 {backup}")
     except OSError as exc:
-        return fail(f"备份旧版程序失败：{exc}")
+        backup_error = str(exc)
+        _write_log(log, f"同目录备份失败：{exc}；尝试备用位置")
+        fallback = (fallback_backup_path
+                    or default_fallback_backup_path(target))
+        if fallback and os.path.abspath(fallback) != backup:
+            try:
+                _copy_backup(target, fallback)
+                backup = os.path.abspath(fallback)
+                backup_ok = True
+                backup_error = ""
+                _write_log(log, f"旧版已备份到备用位置 {backup}")
+            except OSError as fallback_exc:
+                backup_error = f"{backup_error}; {fallback_exc}"
+        if not backup_ok:
+            _write_log(
+                log,
+                f"旧版备份失败（{backup_error}）；将继续更新，无法自动回滚")
+
+    replace_error = None
+    try:
+        _replace_with_retry(payload, target, timeout=replace_timeout)
+    except OSError as exc:
+        replace_error = exc
+        if backup_ok:
+            try:
+                shutil.copy2(payload, target)
+                replace_error = None
+                _write_log(log, "重命名替换失败，已改用复制覆盖")
+            except OSError as copy_exc:
+                replace_error = copy_exc
+    if replace_error is not None:
+        restored = False
+        if backup_ok:
+            try:
+                _restore_backup(backup, target)
+                restored = True
+            except Exception:
+                pass
+        return fail(f"替换程序失败：{replace_error}", rolled_back=restored)
 
     try:
-        shutil.copy2(payload, target)
         copied_sha = _hash_file(target)
         if copied_sha != expected:
             raise ValueError("复制后校验失败")
         _write_log(log, f"新版本已写入 {target}")
     except Exception as exc:
         restored = False
-        try:
-            if os.path.exists(target):
-                os.remove(target)
-            if os.path.exists(backup):
-                _replace_with_retry(backup, target)
+        if backup_ok:
+            try:
+                _restore_backup(backup, target)
                 restored = True
-        except Exception:
-            pass
+            except Exception:
+                pass
         return fail(f"替换程序失败：{exc}", rolled_back=restored)
 
     process = None
@@ -244,17 +320,22 @@ def apply_update_files(target_exe, payload_path, expected_sha256,
                 raise RuntimeError(f"新版本启动后立即退出（代码 {code}）")
     except Exception as exc:
         restored = False
-        try:
-            if os.path.exists(target):
-                os.remove(target)
-            if os.path.exists(backup):
-                _replace_with_retry(backup, target)
+        if backup_ok:
+            try:
+                _restore_backup(backup, target)
                 restored = True
-            # Best-effort relaunch of the old version.
+            except Exception:
+                pass
             if restored:
-                launcher(target, cwd=os.path.dirname(target))
-        except Exception:
-            pass
+                # Best-effort relaunch of the old version.
+                try:
+                    launcher(target, cwd=os.path.dirname(target))
+                except Exception:
+                    pass
+        else:
+            _write_log(
+                log,
+                "未备份旧版，无法自动回滚；新版本文件已写入，可稍后手动启动")
         return fail(f"启动新版本失败：{exc}", rolled_back=restored)
 
     _write_log(log, "新版本已启动")
@@ -269,6 +350,8 @@ def apply_update_files(target_exe, payload_path, expected_sha256,
         "rolled_back": False,
         "target": target,
         "backup": backup,
+        "backup_ok": backup_ok,
+        "backup_error": backup_error,
         "process": process,
     }
 
