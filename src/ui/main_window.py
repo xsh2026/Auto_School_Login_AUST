@@ -27,6 +27,7 @@ from core.updater import (
     UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
 )
 from core.diagnostics import classify_login_result, diagnose_network
+from core import link_boost
 from core.self_update import update_paths
 from version import APP_VERSION
 from ui.hud_splash import HudSplash
@@ -225,6 +226,11 @@ class MainWindow(ctk.CTk):
         self._netdiag_running = False
         self._netdiag_report = ""
         self._netdiag_seq = 0
+        self._linkboost_running = False
+        self._linkboost_report = None
+        self._linkboost_boost_on = False
+        self._linkboost_boost_items = []
+        self._linkboost_seq = 0
         # Background monitoring state
         self._background_monitor = bool(initial_cfg.get("background_monitor", False))
         self._monitor_timer_id = None
@@ -1163,6 +1169,11 @@ class MainWindow(ctk.CTk):
         """窗口关闭时清理"""
         self._quitting = True
         try:
+            if link_boost.is_boost_enabled():
+                link_boost.disable_boost()
+        except Exception:
+            pass
+        try:
             self._fx_timer_res.release()
         except Exception:
             pass
@@ -1428,10 +1439,12 @@ class MainWindow(ctk.CTk):
         nav = ctk.CTkFrame(shell, fg_color=_PALETTE["bg"])
         nav.pack(fill="x", pady=(0, 8))
         self.tab_buttons = {}
-        for name, index in (("登录", "01"), ("配置", "02"), ("断网诊断", "03")):
+        tab_widths = {"登录": 96, "配置": 96, "断网诊断": 112, "联机增强": 112}
+        for name, index in (("登录", "01"), ("配置", "02"),
+                            ("断网诊断", "03"), ("联机增强", "04")):
             button = HudButton(
                 nav, colors=self._raw, bg_key="bg",
-                text=f"{index} / {name}", width=(108 if name != "断网诊断" else 118),
+                text=f"{index} / {name}", width=tab_widths[name],
                 height=38,
                 shape="tab", variant="tab", font_size=11,
                 command=lambda value=name: self._select_tab(value))
@@ -1440,7 +1453,7 @@ class MainWindow(ctk.CTk):
         self.btn_theme = HudButton(
             nav, colors=self._raw, bg_key="bg",
             text=("☾ 深色" if self._theme == "light" else "☀ 暖白"),
-            width=98, height=36, shape="slant", variant="outline", font_size=11,
+            width=88, height=36, shape="slant", variant="outline", font_size=11,
             command=self._toggle_theme)
         self.btn_theme.pack(side="right")
 
@@ -1452,11 +1465,13 @@ class MainWindow(ctk.CTk):
         self.tab_login = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
         self.tab_config = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
         self.tab_netdiag = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
+        self.tab_linkboost = ctk.CTkFrame(self._tab_host, fg_color=_PALETTE["surface"])
         self.tabview = _TabFacade(self)
 
         self._build_login_tab()
         self._build_config_tab()
         self._build_netdiag_tab()
+        self._build_linkboost_tab()
         self._select_tab("登录")
 
     def _build_login_tab(self):
@@ -2028,6 +2043,423 @@ class MainWindow(ctk.CTk):
         self._log(
             f"断网诊断：{summary.get('title', '诊断完成')}（详情见「断网诊断」页）")
 
+    # ==================== 联机增强 ====================
+
+    def _build_linkboost_tab(self):
+        wrap = ctk.CTkFrame(self.tab_linkboost, fg_color=_PALETTE["surface"])
+        wrap.pack(fill="both", expand=True, padx=16, pady=(12, 10))
+
+        head = ctk.CTkFrame(wrap, fg_color=_PALETTE["surface"])
+        head.pack(fill="x", pady=(0, 8))
+        title_col = ctk.CTkFrame(head, fg_color=_PALETTE["surface"])
+        title_col.pack(side="left")
+        ctk.CTkLabel(
+            title_col, text="联机增强", anchor="w",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=_PALETTE["text"]).pack(anchor="w")
+        ctk.CTkLabel(
+            title_col, text="GAME LINK BOOST · LOCAL ONLY", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=8),
+            text_color=_PALETTE["metal"]).pack(anchor="w")
+        actions = ctk.CTkFrame(head, fg_color=_PALETTE["surface"])
+        actions.pack(side="right")
+        self.btn_linkboost_toggle = HudButton(
+            actions, colors=self._raw, bg_key="surface",
+            text="开启联机增强", width=128, height=36, shape="chamfer",
+            variant="ghost", cut=10, font_size=11,
+            command=self._on_linkboost_toggle)
+        self.btn_linkboost_toggle.pack(side="right", padx=(6, 0))
+        self.btn_linkboost_detect = HudButton(
+            actions, colors=self._raw, bg_key="surface",
+            text="开始检测", width=104, height=36, shape="chamfer",
+            variant="primary", cut=10, font_size=11,
+            command=self._on_linkboost_detect)
+        self.btn_linkboost_detect.pack(side="right")
+
+        summary_card = ctk.CTkFrame(
+            wrap, fg_color=_PALETTE["surface_2"], corner_radius=2,
+            border_width=1, border_color=_PALETTE["line_soft"])
+        summary_card.pack(fill="x", pady=(0, 8))
+        top = ctk.CTkFrame(summary_card, fg_color=_PALETTE["surface_2"])
+        top.pack(fill="x", padx=12, pady=(8, 0))
+        ctk.CTkLabel(
+            top, text="// GAME LINK", anchor="w",
+            font=ctk.CTkFont(family="Consolas", size=8, weight="bold"),
+            text_color=_PALETTE["metal"]).pack(side="left")
+        self.lbl_linkboost_time = ctk.CTkLabel(
+            top, text="尚未检测", anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=9),
+            text_color=_PALETTE["faint"])
+        self.lbl_linkboost_time.pack(side="right")
+        self.lbl_linkboost_title = ctk.CTkLabel(
+            summary_card, text="尚未检测", anchor="w",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=_PALETTE["text"])
+        self.lbl_linkboost_title.pack(fill="x", padx=12, pady=(3, 2))
+        self.lbl_linkboost_detail = ctk.CTkLabel(
+            summary_card,
+            text="点击「开始检测」查看连接方式、外网参考延迟与抖动；开启联机增强会临时启用游戏模式、高性能电源和 Wi-Fi 最高性能，关闭或退出程序时恢复。",
+            anchor="w", justify="left", wraplength=505,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"])
+        self.lbl_linkboost_detail.pack(fill="x", padx=12, pady=(0, 8))
+
+        self.linkboost_results = ctk.CTkScrollableFrame(
+            wrap, fg_color=_PALETTE["surface"], corner_radius=2,
+            border_width=1, border_color=_PALETTE["line_soft"])
+        self.linkboost_results.pack(fill="both", expand=True)
+        self._linkboost_placeholder = ctk.CTkLabel(
+            self.linkboost_results,
+            text="暂无检测结果\n点击「开始检测」查看：连接方式 / 外网参考延迟 / 抖动与丢包 / 网关 / 代理与 VPN / 本机优化状态",
+            justify="center", wraplength=430,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["faint"])
+        self._linkboost_placeholder.pack(fill="x", padx=12, pady=28)
+
+    def _linkboost_clear_results(self):
+        self._linkboost_placeholder = None
+        for child in self.linkboost_results.winfo_children():
+            try:
+                child.destroy()
+            except Exception:
+                pass
+
+    def _linkboost_set_summary(self, level, title, detail="", time_text=""):
+        color = _NETDIAG_COLORS.get(level, _NETDIAG_COLORS["info"])
+        self.lbl_linkboost_title.configure(text=title, text_color=color)
+        self.lbl_linkboost_detail.configure(text=detail or "")
+        self.lbl_linkboost_time.configure(text=time_text or "尚未检测")
+
+    def _linkboost_update_toggle(self):
+        on = bool(self._linkboost_boost_on)
+        try:
+            self.btn_linkboost_toggle.configure(
+                text="关闭联机增强" if on else "开启联机增强",
+                variant="danger" if on else "ghost")
+        except Exception:
+            pass
+
+    def _linkboost_row(self, group, title, detail, status="info", hint=""):
+        current = getattr(self, "_linkboost_current_group", None)
+        if group and group != current:
+            self._linkboost_current_group = group
+            ctk.CTkLabel(
+                self.linkboost_results, text=f"// {group}", anchor="w",
+                font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+                text_color=_PALETTE["metal"]).pack(
+                    fill="x", padx=(4, 8), pady=(6, 2))
+        color = _NETDIAG_COLORS.get(status, _NETDIAG_COLORS["unknown"])
+        row = ctk.CTkFrame(
+            self.linkboost_results, fg_color=_PALETTE["surface_2"],
+            corner_radius=2, border_width=1,
+            border_color=_PALETTE["line_soft"])
+        row.pack(fill="x", padx=(2, 8), pady=2)
+        ctk.CTkLabel(
+            row, text=_NETDIAG_SYMBOLS.get(status, "?"), width=22,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=color).pack(side="left", padx=(8, 4), pady=(5, 5),
+                                   anchor="n")
+        text_col = ctk.CTkFrame(row, fg_color=_PALETTE["surface_2"])
+        text_col.pack(side="left", fill="x", expand=True,
+                      padx=(0, 8), pady=(5, 5))
+        ctk.CTkLabel(
+            text_col, text=title, anchor="w",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=_PALETTE["text"]).pack(anchor="w")
+        ctk.CTkLabel(
+            text_col, text=detail, anchor="w", justify="left",
+            wraplength=425, font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"]).pack(anchor="w")
+        if hint:
+            ctk.CTkLabel(
+                text_col, text=hint, anchor="w", justify="left",
+                wraplength=425, font=ctk.CTkFont(size=9),
+                text_color=_PALETTE["faint"]).pack(anchor="w", pady=(1, 0))
+
+    def _linkboost_suggestions(self, info, latency):
+        kind = str((info or {}).get("kind") or "unknown")
+        suggestions = []
+        if kind == "wifi":
+            suggestions.append("优先使用网线连接；Wi-Fi 更容易出现抖动和丢包。")
+        if (info or {}).get("vpn_hints") or (info or {}).get("proxy_enabled"):
+            suggestions.append("检测到 VPN/代理/虚拟网卡，如非必要可在游戏时临时关闭。")
+        loss = latency.get("loss_pct") if latency else None
+        avg = latency.get("latency_ms") if latency else None
+        jitter = latency.get("jitter_ms") if latency else None
+        if loss:
+            suggestions.append("检测到丢包，先排查网线/Wi-Fi 信号或校园网出口拥塞。")
+        if avg is not None and avg > 80:
+            suggestions.append("外网参考延迟偏高（>80ms），本机优化帮助有限，可尝试换校园网出口或游戏区服。")
+        if jitter is not None and jitter > 15:
+            suggestions.append("抖动偏大，建议优先有线并关闭后台下载/视频。")
+        if self._linkboost_boost_on:
+            suggestions.append("联机增强已开启；如笔记本发热或耗电明显，可随时关闭。")
+        else:
+            suggestions.append("可开启联机增强：临时启用游戏模式、高性能电源和 Wi-Fi 最高性能，关闭/退出时恢复。")
+        suggestions.append("联机增强只优化本机设置，不改变校园网出口路由，不保证降低到游戏服务器的延迟。")
+        return suggestions
+
+    def _linkboost_render(self, report):
+        self._linkboost_clear_results()
+        self._linkboost_current_group = None
+        info = report.get("info") or {}
+        latency = report.get("latency") or {}
+        kind = str(info.get("kind") or "unknown")
+        kind_label = {
+            "wired": "有线连接", "wifi": "Wi-Fi 连接",
+            "vpn": "VPN/虚拟网卡", "unknown": "未知连接",
+        }.get(kind, kind)
+        server = report.get("server") or "10.255.0.19"
+        measured_at = latency.get("measured_at") or ""
+        boost_on = bool(self._linkboost_boost_on)
+        avg = latency.get("latency_ms")
+        jitter = latency.get("jitter_ms")
+        loss = latency.get("loss_pct")
+        suggestions = self._linkboost_suggestions(info, latency)
+
+        if kind == "wifi":
+            level, title = "warn", "当前为 Wi-Fi 连接"
+            detail = f"外网参考延迟 {avg if avg is not None else '--'} ms，抖动 {jitter if jitter is not None else '--'} ms，"
+            detail += f"丢包 {loss if loss is not None else '--'}%；建议优先使用网线。"
+        elif not latency.get("ok"):
+            level, title = "warn", "未能测得外网延迟"
+            detail = "ICMP 与 TCP 回退均失败；可能是当前无外网或网络受限。"
+        elif loss:
+            level, title = "warn", f"外网参考延迟 {avg} ms（有丢包）"
+            detail = f"平均 {avg} ms，抖动 {jitter} ms，丢包 {loss}%；当前{kind_label}。"
+        elif avg is not None and avg > 80:
+            level, title = "warn", f"外网参考延迟偏高：{avg} ms"
+            detail = f"平均 {avg} ms，抖动 {jitter} ms，丢包 0%；当前{kind_label}。本机优化对路由帮助有限。"
+        elif boost_on:
+            level, title = "ok", "联机增强已开启"
+            detail = f"当前{kind_label}；外网参考延迟 {avg} ms，抖动 {jitter} ms，丢包 {loss}%。本机优化已启用，关闭或退出程序时恢复。"
+        else:
+            level, title = "ok", "检测完成"
+            detail = f"当前{kind_label}；外网参考延迟 {avg} ms，抖动 {jitter} ms，丢包 {loss}%。可开启联机增强进一步优化本机设置。"
+        self._linkboost_set_summary(level, title, detail, measured_at or "--")
+
+        # Connection group
+        conn_detail = f"{kind_label}：{info.get('adapter') or '未知适配器'}"
+        if info.get("link_speed"):
+            conn_detail += f"（{info['link_speed']}）"
+        if info.get("ip"):
+            conn_detail += f"；IP {info['ip']}"
+        if info.get("gateway"):
+            conn_detail += f"；网关 {info['gateway']}"
+        conn_hint = ""
+        if kind == "wifi":
+            conn_hint = "Wi-Fi 更易受干扰；如条件允许请改用网线。"
+        elif kind == "vpn":
+            conn_hint = "主路由可能经过 VPN/虚拟网卡，可能影响延迟与 NAT 类型。"
+        self._linkboost_row("连接", "连接方式", conn_detail,
+                            "ok" if kind == "wired" else "warn", conn_hint)
+
+        results = latency.get("results") or []
+        if results:
+            parts = []
+            for item in results:
+                if item.get("ok"):
+                    parts.append(
+                        f"{item['target']} {item.get('avg_ms')}ms/丢包{item.get('loss_pct')}%")
+                else:
+                    parts.append(f"{item['target']} 失败")
+            self._linkboost_row(
+                "连接", "延迟样本", "；".join(parts),
+                "ok" if latency.get("ok") else "warn",
+                "外网参考延迟为公共节点 ICMP/TCP 结果，不是游戏服务器实测值。")
+        gw = latency.get("gateway") or {}
+        if gw:
+            gw_detail = (
+                f"网关 {gw.get('target')}：平均 {gw.get('avg_ms')} ms，抖动 {gw.get('jitter_ms')} ms，丢包 {gw.get('loss_pct')}%"
+                if gw.get("ok") else f"网关 {gw.get('target')} 未响应")
+            self._linkboost_row("连接", "网关延迟", gw_detail,
+                                "ok" if gw.get("ok") else "info")
+
+        # Local state group
+        proxy_bits = []
+        if info.get("proxy_enabled"):
+            proxy_bits.append("系统代理已启用" + (f"：{info.get('proxy_server')}" if info.get("proxy_server") else ""))
+        vpn_hints = info.get("vpn_hints") or []
+        if vpn_hints:
+            proxy_bits.append("VPN/虚拟网卡：" + "、".join(vpn_hints[:4]))
+        if proxy_bits:
+            self._linkboost_row(
+                "本机状态", "代理/VPN", "；".join(proxy_bits), "warn",
+                "VPN/代理/加速器可能改变路由，建议游戏时确认是否需要它们。")
+        else:
+            self._linkboost_row(
+                "本机状态", "代理/VPN", "未检测到系统代理或常见 VPN/虚拟网卡。", "ok")
+
+        if boost_on:
+            parts = []
+            for item in self._linkboost_boost_items or []:
+                status_label = {
+                    "applied": "已应用", "already": "原本已启用",
+                    "failed": "失败", "skipped": "跳过", "restored": "已恢复",
+                }.get(item.get("status"), str(item.get("status") or ""))
+                parts.append(f"{item.get('title')}：{status_label}")
+            detail = "；".join(parts) if parts else "已开启"
+            failed = any(item.get("status") == "failed"
+                         for item in (self._linkboost_boost_items or []))
+            self._linkboost_row(
+                "本机状态", "联机增强", detail,
+                "warn" if failed else "ok",
+                "关闭增强或退出程序时会恢复原电源计划/游戏模式/录制设置。")
+        else:
+            self._linkboost_row(
+                "本机状态", "联机增强", "未开启。", "info",
+                "开启后会临时启用游戏模式、高性能电源和 Wi-Fi 最高性能；不会修改校园网路由。")
+
+        # Advice group
+        self._linkboost_row(
+            "建议", "使用建议",
+            "  ".join(f"{index + 1}) {item}" for index, item in enumerate(suggestions)),
+            "info")
+        self._linkboost_row(
+            "建议", "检测范围",
+            "本机连接/电源/游戏模式 + 公共节点参考延迟；不识别具体游戏，不修改校园网账号或出口。",
+            "info")
+
+    def _on_linkboost_detect(self):
+        if self._linkboost_running or self._quitting:
+            return
+        self._linkboost_running = True
+        self._linkboost_seq += 1
+        seq = self._linkboost_seq
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+        server = str(cfg.get("server") or "10.255.0.19")
+        try:
+            self.btn_linkboost_detect.configure(state="disabled", text="检测中...")
+            self.btn_linkboost_toggle.configure(state="disabled")
+        except Exception:
+            pass
+        self._linkboost_clear_results()
+        ctk.CTkLabel(
+            self.linkboost_results,
+            text="正在检测连接方式、网关与外网参考延迟（约 3–6 秒）…",
+            justify="center", wraplength=430,
+            font=ctk.CTkFont(size=10),
+            text_color=_PALETTE["muted"]).pack(fill="x", padx=12, pady=28)
+        self._linkboost_set_summary(
+            "info", "正在检测…",
+            "读取当前网卡与网关，并测量公共节点参考延迟（ICMP，失败时回退 TCP）。", "")
+
+        def _run():
+            try:
+                info = link_boost.collect_link_info(server)
+                latency = link_boost.measure_latency(info.get("gateway", ""))
+                result = {
+                    "info": info, "latency": latency, "server": server,
+                    "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            except Exception as exc:
+                result = {"error": f"检测失败: {str(exc)[:160]}"}
+            self._post_to_ui(
+                lambda: self._handle_linkboost_detect(seq, result))
+
+        threading.Thread(
+            target=_run, daemon=True, name="AUST-linkboost").start()
+
+    def _handle_linkboost_detect(self, seq, result):
+        if self._quitting or seq != self._linkboost_seq:
+            return
+        self._linkboost_running = False
+        try:
+            self.btn_linkboost_detect.configure(state="normal", text="开始检测")
+            self.btn_linkboost_toggle.configure(state="normal")
+        except Exception:
+            pass
+        if not result.get("info"):
+            error = result.get("error", "未知错误")
+            self._linkboost_clear_results()
+            self._linkboost_set_summary(
+                "warn", "检测失败", error, "")
+            self._log(f"联机增强检测失败：{error}")
+            return
+        self._linkboost_report = result
+        self._linkboost_render(result)
+        latency = result.get("latency") or {}
+        self._log(
+            f"联机增强检测：{result['info'].get('adapter') or '未知网卡'}，"
+            f"外网参考延迟 {latency.get('latency_ms')} ms，"
+            f"抖动 {latency.get('jitter_ms')} ms，丢包 {latency.get('loss_pct')}%")
+
+    def _on_linkboost_toggle(self):
+        if self._linkboost_running or self._quitting:
+            return
+        self._linkboost_running = True
+        self._linkboost_seq += 1
+        seq = self._linkboost_seq
+        target_on = not self._linkboost_boost_on
+        try:
+            self.btn_linkboost_detect.configure(state="disabled")
+            self.btn_linkboost_toggle.configure(
+                state="disabled", text="处理中...")
+        except Exception:
+            pass
+        self._linkboost_set_summary(
+            "info",
+            "正在开启联机增强…" if target_on else "正在关闭联机增强…",
+            "临时切换游戏模式/电源计划；关闭或退出程序时会恢复原设置。",
+            "")
+
+        def _run():
+            try:
+                result = (link_boost.enable_boost() if target_on
+                          else link_boost.disable_boost())
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "enabled": self._linkboost_boost_on,
+                    "items": [],
+                    "error": f"设置失败: {str(exc)[:160]}",
+                }
+            if self._quitting and link_boost.is_boost_enabled():
+                try:
+                    link_boost.disable_boost()
+                except Exception:
+                    pass
+            self._post_to_ui(
+                lambda: self._handle_linkboost_toggle(seq, result, target_on))
+
+        threading.Thread(
+            target=_run, daemon=True, name="AUST-linkboost-toggle").start()
+
+    def _handle_linkboost_toggle(self, seq, result, target_on):
+        if self._quitting or seq != self._linkboost_seq:
+            return
+        self._linkboost_running = False
+        self._linkboost_boost_on = bool(result.get("enabled"))
+        self._linkboost_boost_items = list(result.get("items") or [])
+        try:
+            self.btn_linkboost_detect.configure(state="normal", text="开始检测")
+            self.btn_linkboost_toggle.configure(state="normal")
+        except Exception:
+            pass
+        self._linkboost_update_toggle()
+        if result.get("error"):
+            self._linkboost_set_summary(
+                "warn", "联机增强设置失败", str(result.get("error")),
+                datetime.datetime.now().strftime("%H:%M:%S"))
+        elif self._linkboost_boost_on:
+            self._linkboost_set_summary(
+                "ok", "联机增强已开启",
+                "已临时启用本机游戏优化；关闭增强或退出程序时恢复原电源计划/游戏模式/录制设置。"
+                "点击「开始检测」可查看当前延迟。",
+                datetime.datetime.now().strftime("%H:%M:%S"))
+            self._log("联机增强：已开启（游戏模式/高性能电源/Wi-Fi 最高性能，退出时恢复）")
+        else:
+            self._linkboost_set_summary(
+                "info", "联机增强已关闭",
+                "已恢复原电源计划、游戏模式/录制和无线节能设置。",
+                datetime.datetime.now().strftime("%H:%M:%S"))
+            self._log("联机增强：已关闭，已恢复原设置")
+        if self._linkboost_report:
+            self._linkboost_render(self._linkboost_report)
+
     # ==================== 主题 / 标签切换 ====================
 
     def _on_tab_changed(self, value):
@@ -2035,15 +2467,17 @@ class MainWindow(ctk.CTk):
         self._select_tab(value)
 
     def _select_tab(self, value):
-        if value not in ("登录", "配置", "断网诊断"):
+        if value not in ("登录", "配置", "断网诊断", "联机增强"):
             return
         self._active_tab = value
-        for frame in (self.tab_login, self.tab_config, self.tab_netdiag):
+        for frame in (self.tab_login, self.tab_config, self.tab_netdiag,
+                      self.tab_linkboost):
             frame.pack_forget()
         target = {
             "登录": self.tab_login,
             "配置": self.tab_config,
             "断网诊断": self.tab_netdiag,
+            "联机增强": self.tab_linkboost,
         }[value]
         target.pack(fill="both", expand=True)
         self._update_tab_styles()
