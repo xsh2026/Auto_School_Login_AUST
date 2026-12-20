@@ -192,8 +192,8 @@ class MainWindow(ctk.CTk):
         self.bind("<Unmap>", self._on_window_unmap, add="+")
         self.bind("<Map>", self._on_window_map, add="+")
         self._set_window_icon()
-        self.geometry("600x660")
-        self.minsize(560, 600)
+        self.geometry("620x660")
+        self.minsize(580, 600)
 
         self._is_logged_in = False
         self._diag_mode = False  # 诊断模式开关
@@ -1439,21 +1439,21 @@ class MainWindow(ctk.CTk):
         nav = ctk.CTkFrame(shell, fg_color=_PALETTE["bg"])
         nav.pack(fill="x", pady=(0, 8))
         self.tab_buttons = {}
-        tab_widths = {"登录": 100, "配置": 100, "断网诊断": 116, "联机增强": 116}
+        tab_widths = {"登录": 106, "配置": 106, "断网诊断": 124, "联机增强": 124}
         for name, index in (("登录", "01"), ("配置", "02"),
                             ("断网诊断", "03"), ("联机增强", "04")):
             button = HudButton(
                 nav, colors=self._raw, bg_key="bg",
                 text=f"{index} / {name}", width=tab_widths[name],
-                height=44,
-                shape="tab", variant="tab", font_size=12,
+                height=50,
+                shape="tab", variant="tab", font_size=13,
                 command=lambda value=name: self._select_tab(value))
             button.pack(side="left", padx=(0, 6))
             self.tab_buttons[name] = button
         self.btn_theme = HudButton(
             nav, colors=self._raw, bg_key="bg",
             text=("☾ 深色" if self._theme == "light" else "☀ 暖白"),
-            width=92, height=40, shape="slant", variant="outline", font_size=12,
+            width=92, height=44, shape="slant", variant="outline", font_size=12,
             command=self._toggle_theme)
         self.btn_theme.pack(side="right")
 
