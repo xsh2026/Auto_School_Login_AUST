@@ -29,7 +29,7 @@ from core.updater import (
 )
 from core.diagnostics import classify_login_result, diagnose_network
 from core import link_boost
-from core.self_update import update_paths
+from core.self_update import update_paths, default_fallback_backup_path
 from version import APP_VERSION
 from ui.hud_splash import HudSplash
 from ui.hud_widgets import HudActivityBar, HudButton, HudPulse
@@ -721,12 +721,20 @@ class MainWindow(ctk.CTk):
         self._log(f"当前版本：v{APP_VERSION}")
         if getattr(sys, "frozen", False):
             try:
-                backup = sys.executable + ".bak"
-                if os.path.exists(backup):
+                backups = [sys.executable + ".bak"]
+                try:
+                    backups.append(default_fallback_backup_path(sys.executable))
+                except Exception:
+                    pass
+                for backup in backups:
+                    if not os.path.exists(backup):
+                        continue
                     self._log(
                         f"检测到旧版本备份 {os.path.basename(backup)}；"
                         f"如需回滚，请退出程序后将其改回 "
                         f"{os.path.basename(sys.executable)}")
+                    self._log(f"备份位置：{backup}")
+                    break
             except Exception:
                 pass
         self._check_network_once()
@@ -1251,7 +1259,8 @@ class MainWindow(ctk.CTk):
             "正在退出旧版本以完成替换...")
         self._log(
             "替换成功后会自动启动新版本；config.json 与账号配置保留，"
-            f"旧版备份为 {os.path.basename(paths['backup'])}")
+            f"旧版优先备份为 {os.path.basename(paths['backup'])}；"
+            "如程序目录不允许写备份，会自动改存备用位置或跳过备份")
         self._quitting = True
         self._cancel_update_check_timer()
         self._cancel_pending_update_prompt()

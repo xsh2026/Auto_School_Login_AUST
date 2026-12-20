@@ -1281,6 +1281,55 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual(Path(target).read_bytes(), b"OLD-VERSION")
             self.assertEqual(len(calls), 2)
 
+    def test_backup_permission_denied_falls_back_and_updates(self):
+        """桌面等目录禁止写 .bak 时改存 LocalAppData，不阻塞更新。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            blocker = Path(tmp) / "blocked"
+            blocker.write_bytes(b"not-a-directory")
+            blocked_backup = os.path.join(str(blocker), "AUST.exe.bak")
+            fallback = os.path.join(tmp, "fallback", "AUST.exe.bak")
+            calls = []
+            result = self_update.apply_update_files(
+                target, payload, sha,
+                backup_path=blocked_backup,
+                fallback_backup_path=fallback,
+                launcher=lambda path, cwd: (
+                    calls.append(path) or self.FakeProc(None)),
+                settle_seconds=0.05)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["backup_ok"])
+            self.assertEqual(os.path.abspath(result["backup"]),
+                             os.path.abspath(fallback))
+            self.assertEqual(Path(fallback).read_bytes(), b"OLD-VERSION")
+            self.assertEqual(Path(target).read_bytes(), b"NEW-VERSION")
+            self.assertFalse(os.path.exists(payload))
+            self.assertEqual(calls, [target])
+
+    def test_backup_failure_does_not_block_update(self):
+        """同目录和备用位置都写不了时继续更新（无自动回滚），绝不卡在备份。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            target, payload, helper, sha = self._prepare(tmp)
+            blocker = Path(tmp) / "blocked"
+            blocker.write_bytes(b"not-a-directory")
+            blocked_backup = os.path.join(str(blocker), "AUST.exe.bak")
+            blocked_fallback = os.path.join(
+                str(blocker), "fallback", "AUST.exe.bak")
+            calls = []
+            result = self_update.apply_update_files(
+                target, payload, sha,
+                backup_path=blocked_backup,
+                fallback_backup_path=blocked_fallback,
+                launcher=lambda path, cwd: (
+                    calls.append(path) or self.FakeProc(None)),
+                settle_seconds=0.05)
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(result["backup_ok"])
+            self.assertTrue(result["backup_error"])
+            self.assertEqual(Path(target).read_bytes(), b"NEW-VERSION")
+            self.assertFalse(os.path.exists(payload))
+            self.assertEqual(calls, [target])
+
     def test_helper_validates_paths_and_waits_for_old_process(self):
         with tempfile.TemporaryDirectory() as tmp:
             target, payload, helper, sha = self._prepare(tmp)
