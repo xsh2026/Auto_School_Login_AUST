@@ -43,6 +43,11 @@ _PROBE_POOL = concurrent.futures.ThreadPoolExecutor(
 # 图形界面启动自动登录失败后的有限重试
 _AUTO_RETRY_LIMIT = 5
 _AUTO_RETRY_DELAY_MS = 20000
+_AUTO_RETRY_FIRST_DELAY_MS = 8000
+# 开机后网络/Wi-Fi/DHCP/门户可能尚未就绪：启动探测失败时短暂等待重试
+_STARTUP_RETRY_DELAYS_MS = (3000, 5000, 8000, 12000, 20000, 30000)
+# 后台监测自动登录首次失败后更快重试一次
+_MONITOR_LOGIN_FIRST_RETRY_MS = 5000
 
 # 后台持续监测参数
 _MONITOR_INTERVAL_MS = 30000       # 正常在线时每 30 秒检测一次
@@ -202,6 +207,8 @@ class MainWindow(ctk.CTk):
         self._auto_save_timer_id = None  # 自动保存防抖定时器
         self._auto_retry_timer_id = None  # 启动自动登录失败后的重试定时器
         self._auto_retry_count = 0
+        self._startup_retry_timer_id = None
+        self._startup_retry_count = 0
         self._active_tab = "登录"
         self._hud = None
         self._startup_started = False
@@ -1214,6 +1221,12 @@ class MainWindow(ctk.CTk):
             self.after_cancel(self._auto_save_timer_id)
         if self._auto_retry_timer_id:
             self.after_cancel(self._auto_retry_timer_id)
+        if self._startup_retry_timer_id:
+            try:
+                self.after_cancel(self._startup_retry_timer_id)
+            except Exception:
+                pass
+            self._startup_retry_timer_id = None
         if self._pending_timer_id:
             try:
                 self.after_cancel(self._pending_timer_id)
@@ -1240,12 +1253,65 @@ class MainWindow(ctk.CTk):
 
         threading.Thread(target=_run, daemon=True).start()
 
+    def _cancel_startup_retry(self, reset=True):
+        timer = self._startup_retry_timer_id
+        self._startup_retry_timer_id = None
+        if timer:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+        if reset:
+            self._startup_retry_count = 0
+
+    def _retry_startup_probe(self):
+        self._startup_retry_timer_id = None
+        if (self._quitting or self._is_logged_in
+                or self._manual_action_started or self._busy):
+            return
+        if self._monitor_is_active() and not self._monitor_window_is_open():
+            self._cancel_startup_retry(reset=True)
+            self._schedule_monitor()
+            return
+        self._log("启动检测：网络状态可能已变化，重新检测...")
+        self._check_network_once()
+
+    def _schedule_startup_retry(self):
+        """开机网络未就绪时，按短间隔重新探测；超时后交给后台监测/手动。"""
+        if self._quitting or self._is_logged_in or self._manual_action_started:
+            return False
+        delays = _STARTUP_RETRY_DELAYS_MS
+        if self._startup_retry_count >= len(delays):
+            self._startup_retry_count = 0
+            if self._monitor_is_active():
+                self._log("启动检测：等待网络就绪超时，转入后台监测继续尝试")
+                self._schedule_monitor(_MONITOR_FAST_MS)
+            else:
+                self._log("启动检测：等待网络就绪超时，跳过自动登录；可稍后手动登录")
+            return False
+        delay = delays[self._startup_retry_count]
+        self._startup_retry_count += 1
+        self._set_status("等待网络...", "#FFA500")
+        self._log(
+            f"启动检测：尚未确认校园网/网络未就绪，{max(1, delay // 1000)} 秒后重新检测"
+            f"（{self._startup_retry_count}/{len(delays)}）")
+        self._startup_retry_timer_id = self.after(
+            delay, self._retry_startup_probe)
+        return True
+
+    def _logs_indicate_non_campus_online(self, logs):
+        for line in logs or []:
+            if "外网可访问，但未检测到校园网门户" in line:
+                return True
+        return False
+
     def _handle_startup_probe(self, logged_in: bool, logs: list):
         """启动探测完成后：已在线则跳过自动登录，否则尝试自动登录。"""
         self._network_probe_active = False
         # 启动探测最多可能持续十几秒；如果期间用户已经手动登录/刷新，
         # 不要把过期的探测结果覆盖到更新的状态上。
         if self._manual_action_started or self._busy or self._is_logged_in:
+            self._cancel_startup_retry(reset=True)
             self._log("启动探测完成，但期间已有手动操作或在线状态，跳过过期结果")
             if self._monitor_is_active():
                 self._schedule_monitor(_MONITOR_QUICK_RETRY_MS)
@@ -1255,6 +1321,7 @@ class MainWindow(ctk.CTk):
             logged_in, logs,
             non_campus=self._logs_indicate_non_campus(logs))
         if logged_in:
+            self._cancel_startup_retry(reset=True)
             self._log("启动检测：已确认在校园网且在线，跳过自动登录")
             if self._monitor_is_active():
                 self._monitor_failures = 0
@@ -1262,14 +1329,29 @@ class MainWindow(ctk.CTk):
                 self._schedule_monitor()
             return
         if not campus_hint:
-            # 没看到校园网门户特征：可能连的是家庭/其他网络且没有外网。
-            # 不自动向 10.255.0.19 发登录请求，只保持等待/监测。
+            # 开机阶段 Wi-Fi/DHCP/门户可能尚未就绪：外网不可用时短暂重试，
+            # 等网络起来后再确认是否校园网；非校园网在线只额外确认一次。
+            if self._monitor_is_active() and not self._monitor_window_is_open():
+                self._cancel_startup_retry(reset=True)
+                self._log("启动检测：当前不在监测时段，等待监测时段再检测")
+                self._schedule_monitor()
+                return
+            non_campus_online = self._logs_indicate_non_campus_online(logs)
+            if (not non_campus_online) or self._startup_retry_count == 0:
+                if self._schedule_startup_retry():
+                    return
+                # 重试次数用完：已记录超时/转入监测或停止自动登录
+                if self._monitor_is_active() or self._quitting:
+                    return
+                return
+            # 确认是非校园网（外网正常但门户不可达）：不自动发登录请求。
             if self._monitor_is_active():
                 self._log("启动检测：未检测到校园网门户，后台监测将等待校园网连接")
                 self._schedule_monitor()
             else:
                 self._log("启动检测：未检测到校园网门户（可能未连接校园网），跳过自动登录")
             return
+        self._cancel_startup_retry(reset=True)
         if self._monitor_is_active():
             self._log("启动检测：当前未登录，后台监测将自动尝试登录")
             self._schedule_monitor(_MONITOR_FAST_MS)
@@ -1375,6 +1457,7 @@ class MainWindow(ctk.CTk):
     def _on_refresh(self):
         """刷新按钮：检测外网是否可以访问（后台线程，避免阻塞 UI）"""
         self._manual_action_started = True
+        self._cancel_startup_retry(reset=True)
         if self._diag_mode:
             self._diag_wrap_refresh()
             return
@@ -3316,6 +3399,7 @@ class MainWindow(ctk.CTk):
     def _handle_monitor_login_result(self, result, cfg, action_epoch):
         self._set_buttons_enabled(True)
         self._remember_login_result(result)
+        self._cancel_startup_retry(reset=True)
         user_intervened = action_epoch != self._monitor_epoch
         if result.get("ghost"):
             self._is_logged_in = False
@@ -3359,7 +3443,8 @@ class MainWindow(ctk.CTk):
             self._suspend_monitor("账号或配置异常")
             return
         self._monitor_failures += 1
-        delay = self._monitor_delay_ms()
+        delay = (_MONITOR_LOGIN_FIRST_RETRY_MS
+                 if self._monitor_failures <= 1 else self._monitor_delay_ms())
         self._log(f"后台监测：将在 {max(1, delay // 1000)} 秒后重试")
         self._schedule_monitor(delay)
 
@@ -3503,6 +3588,7 @@ class MainWindow(ctk.CTk):
 
     def _on_login(self):
         self._manual_action_started = True
+        self._cancel_startup_retry(reset=True)
         self._monitor_epoch += 1
         self._cancel_monitor_timer()
         self._resume_monitor("后台监测：检测到手动登录，自动重连已恢复", immediate=True)
@@ -3574,11 +3660,14 @@ class MainWindow(ctk.CTk):
         if self._auto_retry_count >= _AUTO_RETRY_LIMIT:
             self._log("自动登录重试次数已用完，请检查网络后手动登录")
             return
+        first = self._auto_retry_count == 0
         self._auto_retry_count += 1
-        delay_seconds = max(1, _AUTO_RETRY_DELAY_MS // 1000)
+        delay_ms = (min(_AUTO_RETRY_DELAY_MS, _AUTO_RETRY_FIRST_DELAY_MS)
+                    if first else _AUTO_RETRY_DELAY_MS)
+        delay_seconds = max(1, delay_ms // 1000)
         self._log(f"将在 {delay_seconds} 秒后自动重试（{self._auto_retry_count}/{_AUTO_RETRY_LIMIT}）")
         self._set_status("等待网络...", "#FFA500")
-        self._auto_retry_timer_id = self.after(_AUTO_RETRY_DELAY_MS, self._retry_auto_login)
+        self._auto_retry_timer_id = self.after(delay_ms, self._retry_auto_login)
 
     def _retry_auto_login(self):
         self._auto_retry_timer_id = None
@@ -3593,6 +3682,7 @@ class MainWindow(ctk.CTk):
     def _handle_login_result(self, result: dict, auto: bool = False):
         self._set_buttons_enabled(True)
         self._remember_login_result(result)
+        self._cancel_startup_retry(reset=True)
         self._cancel_auto_retry()
         if result.get("ghost"):
             # 服务器返回在线，但外网不通（幽灵会话）
@@ -3749,6 +3839,14 @@ class MainWindow(ctk.CTk):
             self.after(0, lambda: self._set_status("验证网络...", "#FFA500"))
             self.after(0, lambda: self._log("登录请求已成功，正在验证外网..."))
             ok, probe_logs = self._verify_real_internet()
+            probe_logs = list(probe_logs or [])
+            # 刚登录后 BRAS/计费同步和校园门户可能还没完全就绪，立即判定幽灵会话
+            # 会误报；失败后短暂等待再复测一次。
+            if not ok:
+                time.sleep(1.8)
+                self.after(0, lambda: self._log("登录后首次外网验证未通过，稍后复测..."))
+                ok, retry_logs = self._verify_real_internet()
+                probe_logs.extend(retry_logs or [])
             result["probe_logs"] = probe_logs
             if not ok:
                 result["ghost"] = True
