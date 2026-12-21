@@ -36,6 +36,14 @@ def main():
         _run_update_helper(args)
         return
 
+    try:
+        decision = _prepare_install(args)
+    except Exception as exc:
+        _log_install_error(f"首次安装初始化失败：{exc}")
+        decision = "run"
+    if decision == "exit":
+        return
+
     if args.silent:
         monitor_enabled = False
         try:
@@ -51,6 +59,113 @@ def main():
             _run_silent()
     else:
         _run_gui()
+
+
+_INSTALL_ERROR_LOG = os.path.join(
+    os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+    "AUST_School_Login", "install_error.log")
+
+
+def _log_install_error(message):
+    try:
+        os.makedirs(os.path.dirname(_INSTALL_ERROR_LOG), exist_ok=True)
+        with open(_INSTALL_ERROR_LOG, "a", encoding="utf-8") as handle:
+            handle.write(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
+    except Exception:
+        pass
+
+
+def _prepare_install(args):
+    """单文件版的首次安装/已安装副本识别。
+
+    返回 "run" 表示继续以当前进程启动；"exit" 表示已安装/已转交/用户取消。
+    """
+    if not getattr(sys, "frozen", False):
+        return "run"
+    try:
+        from version import APP_VERSION
+        from core.install import (
+            default_install_dir, install_application,
+            installed_copy_for_current, launch_installed,
+            refresh_existing_install,
+        )
+        from core.updater import is_newer_version
+    except Exception as exc:
+        _log_install_error(f"安装模块加载失败：{exc}")
+        return "run"
+
+    current = os.path.abspath(sys.executable)
+    installed, marker = installed_copy_for_current(current)
+    marker_exe = str((marker or {}).get("executable") or "")
+    if (marker_exe and os.path.isfile(marker_exe)
+            and os.path.normcase(os.path.abspath(marker_exe))
+            == os.path.normcase(current)):
+        # 当前进程就是安装目录中的副本：正常启动，不再询问目录。
+        return "run"
+    if installed:
+        installed_version = str((marker or {}).get("version") or "")
+        updated = False
+        if (installed_version
+                and is_newer_version(APP_VERSION, installed_version)):
+            # 用户手动运行了更新的安装包：原地更新已安装目录，不重新选目录。
+            result = refresh_existing_install(
+                current, installed, APP_VERSION, create_shortcut=True)
+            if not result.get("ok"):
+                message = str(result.get("error") or "更新已安装版本失败")
+                _log_install_error(message)
+                if not args.silent:
+                    _show_error(
+                        f"{message}\n\n已安装位置：{os.path.dirname(installed)}",
+                        "AUST 自动更新提示")
+                return "exit"
+            updated = True
+            _log_install_error(
+                f"手动安装包已更新已安装版本：v{installed_version} -> "
+                f"v{APP_VERSION} ({installed})")
+        try:
+            launch_installed(installed, silent=bool(args.silent))
+        except Exception as exc:
+            _log_install_error(f"启动已安装版本失败：{exc}")
+            if not args.silent:
+                _show_error(
+                    f"无法启动已安装版本：{exc}\n\n安装位置：{installed}",
+                    "AUST 启动失败")
+        return "exit"
+
+    if args.silent:
+        # 开机静默启动时没人可选目录：自动安装到默认目录，并迁移配置/自启。
+        dest = default_install_dir()
+        result = install_application(
+            current, dest, APP_VERSION, create_shortcut=True)
+        if not result.get("ok"):
+            _log_install_error(
+                f"静默首次安装失败：{result.get('error')}；回退为当前目录运行")
+            return "run"
+        _log_install_error(
+            f"静默首次安装完成：{result.get('executable')}")
+        try:
+            launch_installed(result["executable"], silent=True)
+        except Exception as exc:
+            _log_install_error(f"启动已安装版本失败：{exc}")
+            return "run"
+        return "exit"
+
+    from ui.install_dialog import run_install_dialog
+    result = run_install_dialog(current, APP_VERSION)
+    if not result or not result.get("ok"):
+        return "exit"
+    _log_install_error(
+        f"首次安装完成：{result.get('executable')}；"
+        f"快捷方式：{result.get('shortcut') or '未创建'}")
+    try:
+        launch_installed(result["executable"], silent=False)
+    except Exception as exc:
+        _show_error(
+            f"已安装到：{result.get('executable')}\n\n"
+            f"但自动启动失败：{exc}\n请从桌面快捷方式启动。",
+            "AUST 安装完成")
+    return "exit"
 
 
 _GUI_MUTEX_NAME = "Local\\AUST_School_Login_GUI"
@@ -368,13 +483,14 @@ def _log_silent(msg: str):
 _log_silent_error = _log_silent
 
 
-def _show_error(msg: str):
+def _show_error(msg: str, title: str = "AUST 校园网登录 - 错误"):
     try:
         import tkinter as tk
         from tkinter import messagebox
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror("AUST 校园网登录 - 错误", msg)
+        messagebox.showerror(title, msg)
+        root.destroy()
     except Exception:
         err_file = os.path.join(BASE_DIR, "error.log")
         with open(err_file, "w", encoding="utf-8") as f:

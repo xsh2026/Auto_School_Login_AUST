@@ -819,8 +819,13 @@ def get_app_name() -> str:
     return "AUST校园网自动登录"
 
 
-def _get_launch_command(silent: bool = False) -> str:
+def _get_launch_command(silent: bool = False, exe_path: str = "") -> str:
     """获取启动命令（跨平台），返回可执行的命令字符串"""
+    if exe_path:
+        # 安装/迁移时指向新目录的 exe，而不是当前安装器进程
+        if silent:
+            return f'"{exe_path}" --silent'
+        return f'"{exe_path}"'
     if getattr(sys, 'frozen', False):
         # PyInstaller 打包后
         exe_path = sys.executable
@@ -842,7 +847,7 @@ def _get_launch_command(silent: bool = False) -> str:
 
 # ==================== Windows ====================
 
-def _set_auto_start_windows(enable: bool, silent: bool) -> bool:
+def _set_auto_start_windows(enable: bool, silent: bool, exe_path: str = "") -> bool:
     """Windows: 通过 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 注册表项"""
     try:
         import winreg
@@ -851,7 +856,7 @@ def _set_auto_start_windows(enable: bool, silent: bool) -> bool:
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE) as key:
             if enable:
-                cmd = _get_launch_command(silent)
+                cmd = _get_launch_command(silent, exe_path=exe_path)
                 winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
             else:
                 try:
@@ -1011,7 +1016,8 @@ def _is_auto_start_silent_linux() -> bool:
 
 # ==================== 统一调度 ====================
 
-def set_auto_start(enable: bool, silent: bool = False) -> bool:
+def set_auto_start(enable: bool, silent: bool = False,
+                   exe_path: str = "") -> bool:
     """
     设置/取消开机自启（跨平台）。
     - Windows: HKCU 注册表 Run 键
@@ -1019,7 +1025,7 @@ def set_auto_start(enable: bool, silent: bool = False) -> bool:
     - Linux: ~/.config/autostart .desktop 文件
     """
     if _SYSTEM == "Windows":
-        return _set_auto_start_windows(enable, silent)
+        return _set_auto_start_windows(enable, silent, exe_path=exe_path)
     elif _SYSTEM == "Darwin":
         return _set_auto_start_macos(enable, silent)
     elif _SYSTEM == "Linux":

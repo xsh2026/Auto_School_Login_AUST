@@ -2,6 +2,26 @@
 
 本项目版本号定义在 `src/version.py`（`APP_VERSION`），GitHub Release tag 使用 `vX.Y.Z` 格式，两者保持同步。
 
+## [2.8.0] - 2026-12-21
+
+### 新增
+- **首次安装选择目录**
+  - 单文件版第一次启动不再直接进主界面，而是先显示「首次安装 · 选择目录」窗口
+  - 默认 `D:\AUST校园网自动登录`；无 D 盘时使用 `%LOCALAPPDATA%\Programs\AUST校园网自动登录`
+  - 拒绝桌面、下载、Program Files、Windows、磁盘根目录等易受限位置；实际探测普通写入和 `.bak` 备份写入
+  - 安装时复制 exe、迁移 `config.json`/`USAGE.txt`/旧版 `AUST.exe.bak`，创建或更新桌面快捷方式，迁移开机自启路径，然后从新目录启动
+  - 安装标记写入 `%LOCALAPPDATA%\AUST_School_Login\install.json`；以后启动和自动更新都使用该目录，不再询问
+  - `--silent` 开机静默启动且尚未选过目录时，自动安装到默认目录并迁移配置/自启
+  - 手动运行更新的安装包时原地更新已安装目录（不重选目录、保留配置、尽力备份旧 exe）；同版本或旧安装包则打开已安装版本
+  - 支持环境变量 `AUST_INSTALL_DIR` 覆盖默认目录（便于批量部署/测试）
+  - 新增 `src/core/install.py`、`src/ui/install_dialog.py`、`tests/test_install.py` 与安装窗口截图
+
+### 验证
+- 单元测试：`110 passed, 10 subtests passed`（新增目录校验、迁移、安装标记、已安装副本识别、启动分流等 10 项）
+- 打包版首次安装端到端：自动点击安装后，exe/config/标记/快捷方式均指向所选目录，新窗口正常启动
+- 真实 v2.7.7 → v2.8.0 自动更新：helper 替换后弹出首次安装，迁移配置/自启，从新目录启动；再次启动不再询问
+- 打包版启动冒烟验证通过
+
 ## [2.7.7] - 2026-12-21
 
 ### 修复
