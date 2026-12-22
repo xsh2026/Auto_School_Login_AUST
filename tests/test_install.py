@@ -16,6 +16,7 @@ sys.path.insert(0, str(PROJECT / "src"))
 from core import install  # noqa: E402
 from core import login  # noqa: E402
 import main as app_main  # noqa: E402
+from version import APP_VERSION  # noqa: E402
 
 
 class InstallDirValidationTests(unittest.TestCase):
@@ -42,6 +43,23 @@ class InstallDirValidationTests(unittest.TestCase):
                           install.validate_install_dir(tmp))
             self.assertEqual(
                 install.validate_install_dir(tmp, source_exe=target), "")
+
+    def test_default_uses_localappdata_not_external_drive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {
+                    "LOCALAPPDATA": tmp, "AUST_INSTALL_DIR": ""}):
+                default = install.default_install_dir()
+            self.assertEqual(
+                os.path.normcase(default),
+                os.path.normcase(os.path.join(
+                    tmp, "Programs", "AUST校园网自动登录")))
+
+    def test_rejects_removable_and_network_drives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(install, "_install_drive_type", return_value=2):
+                self.assertIn("移动", install.validate_install_dir(tmp))
+            with mock.patch.object(install, "_install_drive_type", return_value=4):
+                self.assertIn("网络盘", install.validate_install_dir(tmp))
 
 
 class InstallApplicationTests(unittest.TestCase):
@@ -165,6 +183,89 @@ class InstallApplicationTests(unittest.TestCase):
             login._get_launch_command(silent=False, exe_path=str(installed_exe)),
             f'"{installed_exe}"')
 
+    def test_warns_when_existing_install_is_on_removable_drive(self):
+        installed_dir = Path(self.tmp) / "install"
+        installed_dir.mkdir()
+        installed_exe = installed_dir / "AUST.exe"
+        installed_exe.write_bytes(b"NEW")
+        install.write_install_marker(
+            str(installed_dir), str(installed_exe), "2.8.0")
+        with mock.patch.object(install, "_install_drive_type", return_value=2):
+            warn = install.install_location_warning(str(installed_exe))
+        self.assertIn("移动磁盘", warn)
+        with mock.patch.object(install, "_install_drive_type", return_value=3):
+            self.assertEqual(
+                install.install_location_warning(str(installed_exe)), "")
+
+
+class AutoStartRepairTests(unittest.TestCase):
+    def test_startup_approval_binary(self):
+        self.assertTrue(login._startup_approval_disabled(b"\x03" + b"\x00" * 11))
+        self.assertFalse(login._startup_approval_disabled(b"\x02" + b"\x00" * 11))
+        self.assertFalse(login._startup_approval_disabled(None))
+
+    def test_ensure_repairs_missing_run_entry(self):
+        exe = r"C:\Users\demo\AppData\Local\Programs\AUST校园网自动登录\AUST.exe"
+        calls = []
+        with mock.patch.object(login, "_SYSTEM", "Windows"), \
+                mock.patch.object(login, "_read_run_command_windows", return_value=""), \
+                mock.patch.object(login, "_startup_approved_value_windows", return_value=None), \
+                mock.patch.object(login, "set_auto_start",
+                                  side_effect=lambda *a, **k: calls.append((a, k)) or True), \
+                mock.patch.object(login, "is_auto_start_enabled", return_value=True), \
+                mock.patch.object(login, "is_auto_start_silent", return_value=True):
+            result = login.ensure_auto_start(exe, True, True)
+        self.assertTrue(result["repaired"])
+        self.assertTrue(result["enabled"])
+        self.assertEqual(calls[0][0][0], True)
+        self.assertEqual(calls[0][1]["exe_path"], exe)
+        self.assertEqual(calls[0][1]["silent"], True)
+
+    def test_ensure_does_not_override_windows_disabled(self):
+        exe = r"C:\AUST\AUST.exe"
+        calls = []
+        with mock.patch.object(login, "_SYSTEM", "Windows"), \
+                mock.patch.object(
+                    login, "_read_run_command_windows",
+                    return_value=f'"{exe}" --silent'), \
+                mock.patch.object(
+                    login, "_startup_approved_value_windows",
+                    return_value=b"\x03" + b"\x00" * 11), \
+                mock.patch.object(login, "set_auto_start",
+                                  side_effect=lambda *a, **k: calls.append((a, k))):
+            result = login.ensure_auto_start(exe, True, True)
+        self.assertTrue(result["windows_disabled"])
+        self.assertFalse(result["repaired"])
+        self.assertFalse(result["enabled"])
+        self.assertEqual(calls, [])
+
+    def test_ensure_repairs_stale_path(self):
+        exe = r"C:\New\AUST.exe"
+        calls = []
+        with mock.patch.object(login, "_SYSTEM", "Windows"), \
+                mock.patch.object(
+                    login, "_read_run_command_windows",
+                    return_value='"C:\\Old\\AUST.exe"'), \
+                mock.patch.object(login, "_startup_approved_value_windows", return_value=None), \
+                mock.patch.object(login, "set_auto_start",
+                                  side_effect=lambda *a, **k: calls.append((a, k)) or True), \
+                mock.patch.object(login, "is_auto_start_enabled", return_value=True), \
+                mock.patch.object(login, "is_auto_start_silent", return_value=False):
+            result = login.ensure_auto_start(exe, False, False)
+        self.assertTrue(result["repaired"])
+        self.assertEqual(calls[0][1]["exe_path"], exe)
+        self.assertFalse(calls[0][1]["silent"])
+
+    def test_migration_respects_windows_disabled(self):
+        with mock.patch.object(login, "is_auto_start_enabled", return_value=False), \
+                mock.patch.object(login, "is_auto_start_silent", return_value=True), \
+                mock.patch.object(login, "is_auto_start_disabled", return_value=True), \
+                mock.patch.object(login, "set_auto_start") as setter:
+            result = install._migrate_auto_start(r"D:\AUST\AUST.exe", r"C:\old\AUST.exe")
+        self.assertTrue(result["windows_disabled"])
+        self.assertFalse(result["enabled"])
+        setter.assert_not_called()
+
 
 class FirstRunDispatchTests(unittest.TestCase):
     def test_current_installed_copy_runs_normally(self):
@@ -181,6 +282,8 @@ class FirstRunDispatchTests(unittest.TestCase):
                     mock.patch.object(sys, "executable", str(exe)):
                 decision = app_main._prepare_install(Namespace(silent=False))
             self.assertEqual(decision, "run")
+            self.assertEqual(
+                install.read_install_marker()["version"], APP_VERSION)
 
     def test_newer_installer_updates_existing_then_launches(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -102,6 +102,14 @@ def _prepare_install(args):
             and os.path.normcase(os.path.abspath(marker_exe))
             == os.path.normcase(current)):
         # 当前进程就是安装目录中的副本：正常启动，不再询问目录。
+        try:
+            if str((marker or {}).get("version") or "") != APP_VERSION:
+                from core.install import write_install_marker
+                write_install_marker(
+                    os.path.dirname(current), current, APP_VERSION,
+                    source=str((marker or {}).get("source") or ""))
+        except Exception:
+            pass
         return "run"
     if installed:
         installed_version = str((marker or {}).get("version") or "")

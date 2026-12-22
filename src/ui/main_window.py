@@ -20,7 +20,7 @@ from tkinter import messagebox
 from core.login import (
     build_login_url, send_login_request, send_logout_request,
     set_auto_start, is_auto_start_enabled, is_auto_start_silent, mask_url,
-    check_portal_online, detect_campus_portal,
+    check_portal_online, detect_campus_portal, ensure_auto_start,
 )
 from core.config import load_config, save_config, ISP_LABELS
 from core.updater import (
@@ -30,6 +30,7 @@ from core.updater import (
 from core.diagnostics import classify_login_result, diagnose_network
 from core import link_boost
 from core.self_update import update_paths, default_fallback_backup_path
+from core.install import install_location_warning
 from version import APP_VERSION
 from ui.hud_splash import HudSplash
 from ui.hud_widgets import HudActivityBar, HudButton, HudPulse
@@ -212,6 +213,7 @@ class MainWindow(ctk.CTk):
         self._auto_retry_count = 0
         self._startup_retry_timer_id = None
         self._startup_retry_count = 0
+        self._autostart_notice = ""
         self._active_tab = "登录"
         self._hud = None
         self._startup_started = False
@@ -737,8 +739,40 @@ class MainWindow(ctk.CTk):
                     break
             except Exception:
                 pass
+        try:
+            if getattr(sys, "frozen", False):
+                warn = install_location_warning(os.path.abspath(sys.executable))
+                if warn:
+                    self._log(f"提示：{warn}")
+                    if not self._autostart_notice:
+                        self._autostart_notice = warn
+        except Exception:
+            pass
         self._check_network_once()
         self._schedule_auto_update_check(3000)
+        self.after(500, self._show_autostart_notice)
+
+    def _show_autostart_notice(self):
+        notice = getattr(self, "_autostart_notice", "")
+        self._autostart_notice = ""
+        if not notice or self._quitting:
+            return
+        hidden = bool(getattr(self, "_hidden_to_tray", False)
+                      or getattr(self, "_start_minimized", False))
+        if hidden:
+            icon = self._tray_icon
+            if icon is not None:
+                try:
+                    icon.notify(
+                        "开机自启需要处理：请在配置页查看或重新开启。",
+                        "AUST 校园网自动登录")
+                except Exception:
+                    pass
+            return
+        try:
+            messagebox.showwarning("开机自启", notice, parent=self)
+        except Exception:
+            pass
 
     # ==================== 检查更新（第一阶段：检查 + 提示） ====================
 
@@ -2853,6 +2887,38 @@ class MainWindow(ctk.CTk):
         self.combo_isp.set(ISP_LABELS.get(cfg.get("isp", "student_telecom"), "学生电信出口"))
         self.entry_server.insert(0, cfg.get("server", "10.255.0.19"))
 
+        # 先校正开机自启：修复旧路径/丢失的 Run 项；若 Windows 已禁用则尊重
+        # 系统状态并提示（不擅自覆盖用户在任务管理器/优化软件里的选择）。
+        auto_status = {}
+        try:
+            auto_status = ensure_auto_start(
+                os.path.abspath(sys.executable),
+                desired_enabled=bool(cfg.get("auto_start", False)),
+                desired_silent=bool(cfg.get("auto_start_silent", False)))
+        except Exception as exc:
+            auto_status = {"error": str(exc)}
+        if auto_status.get("windows_disabled"):
+            if cfg.get("auto_start"):
+                self._log(
+                    "开机自启：检测到 Windows 启动应用/系统优化工具已禁用本程序；"
+                    "如需恢复请在配置页重新开启「开机自动启动本程序」")
+                try:
+                    save_config({**cfg, "auto_start": False})
+                except Exception:
+                    pass
+                self._autostart_notice = (
+                    "检测到开机自启已被 Windows 启动应用或系统优化工具禁用，"
+                    "已暂时关闭。\n\n如需恢复，请在配置页重新打开"
+                    "「开机自动启动本程序」（会清除系统禁用标记）。")
+        elif auto_status.get("error"):
+            self._log(f"开机自启自动修复失败：{auto_status['error']}")
+            self._autostart_notice = (
+                "开机自启设置可能未生效：\n\n"
+                f"{auto_status['error']}\n\n"
+                "请检查安全软件/启动项管理，或在配置页重新开关一次。")
+        elif auto_status.get("repaired"):
+            self._log("开机自启：已自动修复为当前程序路径/参数")
+
         # 加载开机自启状态（从注册表读取，而非 config.json，确保真实状态）
         auto_start = is_auto_start_enabled()
         if auto_start:
@@ -2866,6 +2932,8 @@ class MainWindow(ctk.CTk):
             self.switch_silent.select()
         else:
             self.switch_silent.deselect()
+        if auto_start:
+            self._log("开机自启：已开启" + ("（静默启动）" if silent else ""))
 
         # 后台持续监测由 config.json 保存；运行状态在 _on_monitor_changed 中立即生效
         self._background_monitor = bool(cfg.get("background_monitor", False))

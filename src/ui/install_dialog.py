@@ -117,9 +117,10 @@ class InstallDialog(ctk.CTk):
         body.pack(fill="both", expand=True, padx=28, pady=(16, 0))
         ctk.CTkLabel(
             body,
-            text=("请选择一个有写入权限的目录（不要选桌面、下载、Program Files "
-                  "或系统目录）。\n安装后程序会在这个目录运行；以后启动和自动更新都留在"
-                  "这里，不会再次询问。\n当前目录里的 config.json 和旧版备份会自动迁移。"),
+            text=("请选择一个有写入权限的本机固定硬盘目录（不要选桌面、下载、"
+                  "Program Files、系统目录，或 U 盘/移动硬盘/网络盘）。\n"
+                  "安装后程序会在这个目录运行；以后启动和自动更新都留在这里，"
+                  "不会再次询问。\n当前目录里的 config.json 和旧版备份会自动迁移。"),
             anchor="w", justify="left", wraplength=580,
             font=ctk.CTkFont(size=12),
             text_color=c["muted"]).pack(anchor="w", padx=16, pady=(14, 10))

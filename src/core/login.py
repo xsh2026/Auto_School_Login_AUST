@@ -847,14 +847,75 @@ def _get_launch_command(silent: bool = False, exe_path: str = "") -> str:
 
 # ==================== Windows ====================
 
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_STARTUP_APPROVED_RUN = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer"
+    r"\StartupApproved\Run")
+
+
+def _startup_approval_disabled(data) -> bool:
+    """Windows StartupApproved 二进制值：首字节奇数表示已禁用（常见 03）。"""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return False
+    return bool(data[0] & 1)
+
+
+def _startup_approved_value_windows(app_name):
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, _STARTUP_APPROVED_RUN, 0,
+                winreg.KEY_READ) as key:
+            try:
+                value, _ = winreg.QueryValueEx(key, app_name)
+                return value
+            except FileNotFoundError:
+                return None
+    except Exception:
+        return None
+
+
+def _clear_startup_approved_windows(app_name) -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, _STARTUP_APPROVED_RUN, 0,
+                winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, app_name)
+            except FileNotFoundError:
+                pass
+        return True
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+
+
+def _read_run_command_windows(app_name) -> str:
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                winreg.KEY_READ) as key:
+            try:
+                value, _ = winreg.QueryValueEx(key, app_name)
+                return str(value or "")
+            except FileNotFoundError:
+                return ""
+    except Exception:
+        return ""
+
+
 def _set_auto_start_windows(enable: bool, silent: bool, exe_path: str = "") -> bool:
     """Windows: 通过 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 注册表项"""
     try:
         import winreg
-        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         app_name = get_app_name()
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE) as key:
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                winreg.KEY_SET_VALUE) as key:
             if enable:
                 cmd = _get_launch_command(silent, exe_path=exe_path)
                 winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
@@ -863,6 +924,12 @@ def _set_auto_start_windows(enable: bool, silent: bool, exe_path: str = "") -> b
                     winreg.DeleteValue(key, app_name)
                 except FileNotFoundError:
                     pass
+        # 任务管理器/系统优化工具可能把启动项标记为“已禁用”；
+        # 重新开启时必须清掉 StartupApproved 的禁用标记，否则仍不会自启。
+        _clear_startup_approved_windows(app_name)
+        if enable and _startup_approval_disabled(
+                _startup_approved_value_windows(app_name)):
+            return False
         return True
     except Exception as e:
         print(f"设置开机自启失败: {e}")
@@ -871,32 +938,93 @@ def _set_auto_start_windows(enable: bool, silent: bool, exe_path: str = "") -> b
 
 def _is_auto_start_enabled_windows() -> bool:
     try:
-        import winreg
-        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         app_name = get_app_name()
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ) as key:
-            try:
-                value, _ = winreg.QueryValueEx(key, app_name)
-                return bool(value)
-            except FileNotFoundError:
-                return False
+        value = _read_run_command_windows(app_name)
+        if not value:
+            return False
+        if _startup_approval_disabled(_startup_approved_value_windows(app_name)):
+            return False
+        return True
     except Exception:
         return False
 
 
 def _is_auto_start_silent_windows() -> bool:
     try:
-        import winreg
-        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         app_name = get_app_name()
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ) as key:
-            try:
-                value, _ = winreg.QueryValueEx(key, app_name)
-                return "--silent" in str(value)
-            except FileNotFoundError:
-                return False
+        return "--silent" in _read_run_command_windows(app_name)
     except Exception:
         return False
+
+
+def is_auto_start_disabled() -> bool:
+    """Run 项存在，但被 Windows 启动应用/优化工具标记为禁用。"""
+    if _SYSTEM != "Windows":
+        return False
+    try:
+        app_name = get_app_name()
+        if not _read_run_command_windows(app_name):
+            return False
+        return _startup_approval_disabled(
+            _startup_approved_value_windows(app_name))
+    except Exception:
+        return False
+
+
+def get_auto_start_command() -> str:
+    if _SYSTEM == "Windows":
+        return _read_run_command_windows(get_app_name())
+    return ""
+
+
+def _commands_equal(left, right) -> bool:
+    return os.path.normcase(str(left or "").strip()) == os.path.normcase(
+        str(right or "").strip())
+
+
+def ensure_auto_start(exe_path, desired_enabled=False,
+                      desired_silent=False) -> dict:
+    """启动时校正开机自启：修复丢失/旧路径；不覆盖 Windows 的“已禁用”。"""
+    result = {
+        "enabled": False, "silent": False, "windows_disabled": False,
+        "repaired": False, "error": "", "command": "", "expected": "",
+    }
+    if _SYSTEM != "Windows":
+        result["enabled"] = bool(is_auto_start_enabled())
+        result["silent"] = bool(is_auto_start_silent())
+        return result
+    try:
+        app_name = get_app_name()
+        command = _read_run_command_windows(app_name)
+        result["command"] = command
+        if command and _startup_approval_disabled(
+                _startup_approved_value_windows(app_name)):
+            result["windows_disabled"] = True
+            result["silent"] = "--silent" in command
+            return result
+        want = bool(desired_enabled) or bool(command)
+        if not want:
+            return result
+        silent = (bool(desired_silent) if desired_enabled
+                  else "--silent" in command)
+        expected = _get_launch_command(
+            silent, exe_path=os.path.abspath(str(exe_path)))
+        result["expected"] = expected
+        result["silent"] = silent
+        if command and _commands_equal(command, expected):
+            result["enabled"] = True
+            return result
+        ok = set_auto_start(True, silent=silent, exe_path=exe_path)
+        result["enabled"] = bool(is_auto_start_enabled())
+        result["silent"] = bool(is_auto_start_silent())
+        result["repaired"] = bool(ok and result["enabled"])
+        if not result["repaired"]:
+            result["error"] = (
+                "写入开机自启失败（可能被安全软件、启动项管理或组策略拦截）")
+        return result
+    except Exception as exc:
+        result["error"] = f"检查开机自启失败：{exc}"
+        return result
 
 
 # ==================== macOS ====================

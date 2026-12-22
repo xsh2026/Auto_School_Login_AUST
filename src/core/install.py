@@ -107,17 +107,27 @@ def _dir_writable_probe(path):
 
 
 def default_install_dir():
-    """优先 D 盘；没有 D 盘时用当前用户 LocalAppData（无需管理员）。"""
+    """默认装在系统盘当前用户目录：不依赖 D 盘/移动硬盘，开机自启最稳。"""
     override = str(os.environ.get("AUST_INSTALL_DIR") or "").strip()
     if override:
         return _abs(override)
-    for drive in ("D:",):
-        root = drive + os.sep
-        if os.path.isdir(root) and not _dir_writable_probe(
-                os.path.join(root, "AUST校园网自动登录")):
-            return os.path.join(root, "AUST校园网自动登录")
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     return os.path.join(base, "Programs", "AUST校园网自动登录")
+
+
+def _install_drive_type(path):
+    """Windows 驱动器类型：3=固定硬盘，2=可移动，4=网络，5=光驱。"""
+    if os.name != "nt":
+        return 3
+    try:
+        import ctypes
+        absolute = _abs(path)
+        drive = os.path.splitdrive(absolute)[0]
+        if not drive:
+            return 4 if absolute.startswith("\\\\") else 3
+        return int(ctypes.windll.kernel32.GetDriveTypeW(drive + "\\"))
+    except Exception:
+        return 3
 
 
 def restricted_dir_reason(path):
@@ -138,6 +148,13 @@ def restricted_dir_reason(path):
     if ("program files" in parts or "program files (x86)" in parts
             or "windows" in parts):
         return "请勿选择 Program Files / Windows 等系统目录"
+    drive_type = _install_drive_type(norm)
+    if drive_type != 3:
+        if drive_type == 4:
+            return ("请选择本机固定硬盘上的目录；网络盘在开机时通常不可用，"
+                    "会导致开机自启失败")
+        return ("请选择本机固定硬盘上的目录；U 盘/移动硬盘/光驱在开机时"
+                "可能尚未就绪，会导致开机自启失败")
     return ""
 
 
@@ -245,9 +262,15 @@ def _migrate_auto_start(installed_exe, source_exe):
     """把旧路径的开机自启改到新目录；返回结果描述。"""
     try:
         from core.login import (
-            set_auto_start, is_auto_start_enabled, is_auto_start_silent)
+            set_auto_start, is_auto_start_enabled, is_auto_start_silent,
+            is_auto_start_disabled)
         old_enabled = bool(is_auto_start_enabled())
         old_silent = bool(is_auto_start_silent())
+        if is_auto_start_disabled():
+            # 尊重 Windows 启动应用/系统优化工具的禁用状态，不擅自恢复；
+            # 用户可在新版配置页重新开启（会清掉禁用标记）。
+            return {"enabled": False, "ok": True, "silent": old_silent,
+                    "windows_disabled": True}
         cfg = _read_source_config(source_exe)
         want = bool(cfg.get("auto_start", False)) or old_enabled
         silent = bool(cfg.get("auto_start_silent", False)) or old_silent
@@ -307,6 +330,9 @@ def install_application(source_exe, dest_dir, version,
             auto = _migrate_auto_start(target, source)
             if auto.get("enabled") and not auto.get("ok"):
                 warnings.append("开机自启路径迁移失败，请在配置页重新开关一次")
+            if auto.get("windows_disabled"):
+                warnings.append(
+                    "检测到 Windows 已禁用开机启动项；安装后请在配置页重新开启")
 
         shortcut = ""
         shortcut_error = ""
@@ -372,6 +398,8 @@ def refresh_existing_install(source_exe, installed_exe, version,
         pass
     # 保留已安装目录的配置；自启迁移以已安装目录的 config 为准
     auto = _migrate_auto_start(target, target)
+    if auto.get("windows_disabled"):
+        pass
     shortcut, shortcut_error = ("", "")
     if create_shortcut:
         shortcut, shortcut_error = _create_shortcut(target)
@@ -394,6 +422,25 @@ def installed_copy_for_current(current_exe):
     if _norm(installed) == _norm(current_exe):
         return None, marker
     return installed, marker
+
+
+def install_location_warning(current_exe=""):
+    """已安装副本位于移动/网络盘时，开机自启可能因盘符未就绪而失败。"""
+    marker = read_install_marker()
+    if not marker:
+        return ""
+    installed = str(marker.get("executable") or "")
+    if not installed or not os.path.isfile(installed):
+        return ""
+    if current_exe and _norm(installed) != _norm(current_exe):
+        return ""
+    if _install_drive_type(installed) == 3:
+        return ""
+    return ("当前程序安装在移动磁盘/网络盘上，开机时该盘可能尚未就绪，"
+            "会导致开机自启失败。建议先退出程序，删除 "
+            "%LOCALAPPDATA%\\AUST_School_Login\\install.json，"
+            "再运行当前目录的 AUST.exe 重新选择系统盘目录（如默认的 "
+            "%LOCALAPPDATA%\\Programs\\AUST校园网自动登录）。")
 
 
 def launch_installed(executable, silent=False):
