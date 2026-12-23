@@ -75,6 +75,41 @@ def parse_version(value):
     return tuple(int(part) for part in parts)
 
 
+def sanitize_last_update_check(value, now=None, max_future_seconds=300):
+    """规范化上次检查时间；明显在未来的异常值（如测试/改时钟遗留）归零。"""
+    try:
+        timestamp = int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+    if timestamp <= 0:
+        return 0
+    current = time.time() if now is None else float(now)
+    if timestamp > current + max(0.0, float(max_future_seconds)):
+        return 0
+    return timestamp
+
+
+def update_check_delay_ms(last_check, now=None,
+                          interval=UPDATE_CHECK_INTERVAL_SECONDS,
+                          min_delay_ms=5000, max_future_seconds=300):
+    """计算下一次自动检查更新的延迟，并限制在安全范围内。
+
+    避免 ``last_update_check`` 被写成很远的未来时间时，Tk ``after`` 延迟溢出
+    变成 1ms 空转（会导致后台占满一个 CPU 核心、界面卡死）。
+    """
+    current = time.time() if now is None else float(now)
+    stamp = sanitize_last_update_check(
+        last_check, now=current, max_future_seconds=max_future_seconds)
+    minimum = max(0, int(min_delay_ms))
+    if stamp <= 0:
+        return minimum
+    due_at = stamp + float(interval)
+    if due_at <= current:
+        return minimum
+    cap = max(minimum, int(float(interval) * 1000))
+    return max(minimum, min(cap, int(round((due_at - current) * 1000))))
+
+
 def is_newer_version(remote_version, current_version):
     """Return True only when remote_version is a higher semantic version."""
     remote = parse_version(remote_version)

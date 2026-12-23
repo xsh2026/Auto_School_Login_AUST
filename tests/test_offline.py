@@ -1526,5 +1526,33 @@ class MainEntryTests(unittest.TestCase):
             [("gui", False)])
 
 
+class UpdateScheduleGuardTests(unittest.TestCase):
+    def test_future_last_update_check_is_reset(self):
+        now = 1_800_000_000
+        self.assertEqual(
+            updater.sanitize_last_update_check(9_999_999_999, now=now), 0)
+        self.assertEqual(
+            updater.sanitize_last_update_check(now - 100, now=now), now - 100)
+        self.assertEqual(
+            updater.sanitize_last_update_check(now + 30, now=now), now + 30)
+        self.assertEqual(updater.sanitize_last_update_check("bad"), 0)
+
+    def test_update_delay_is_clamped_and_never_overflows(self):
+        now = 1_800_000_000
+        interval = updater.UPDATE_CHECK_INTERVAL_SECONDS
+        self.assertEqual(
+            updater.update_check_delay_ms(0, now=now), 5000)
+        self.assertEqual(
+            updater.update_check_delay_ms(now, now=now), interval * 1000)
+        self.assertEqual(
+            updater.update_check_delay_ms(9_999_999_999, now=now), 5000)
+        self.assertEqual(
+            updater.update_check_delay_ms(
+                now - interval + 10, now=now), 10000)
+        self.assertEqual(
+            updater.update_check_delay_ms(now + 100, now=now),
+            interval * 1000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -26,6 +26,7 @@ from core.config import load_config, save_config, ISP_LABELS
 from core.updater import (
     check_latest_release, check_for_update, download_update_asset,
     UPDATE_CHECK_INTERVAL_SECONDS, RELEASES_PAGE,
+    sanitize_last_update_check, update_check_delay_ms,
 )
 from core.diagnostics import classify_login_result, diagnose_network
 from core import link_boost
@@ -275,11 +276,8 @@ class MainWindow(ctk.CTk):
         self._hidden_to_tray = False
         self._tray_logged_failure = False
         self._auto_check_updates = bool(initial_cfg.get("auto_check_updates", True))
-        try:
-            self._last_update_check = max(
-                0, int(initial_cfg.get("last_update_check", 0) or 0))
-        except (TypeError, ValueError):
-            self._last_update_check = 0
+        self._last_update_check = sanitize_last_update_check(
+            initial_cfg.get("last_update_check", 0))
         self._skipped_update_version = str(
             initial_cfg.get("skipped_update_version", "") or "").strip()
         self._update_feed_url = str(
@@ -807,15 +805,13 @@ class MainWindow(ctk.CTk):
         if self._quitting or not self._auto_check_updates:
             return
         if delay_ms is None:
-            now = time.time()
-            due_at = self._last_update_check + UPDATE_CHECK_INTERVAL_SECONDS
-            if self._last_update_check <= 0 or due_at <= now:
-                delay_ms = 5000
-            else:
-                delay_ms = max(5000, int((due_at - now) * 1000))
+            delay_ms = update_check_delay_ms(self._last_update_check)
+        # Tk after 的延迟过大（>~24 天）会溢出并变成 1ms 空转；统一限制范围
+        max_delay = int(UPDATE_CHECK_INTERVAL_SECONDS * 1000)
+        delay_ms = max(500, min(int(delay_ms), max_delay))
         try:
             self._update_check_timer_id = self.after(
-                max(500, int(delay_ms)), self._maybe_auto_update_check)
+                delay_ms, self._maybe_auto_update_check)
         except Exception:
             self._update_check_timer_id = None
 
@@ -829,8 +825,10 @@ class MainWindow(ctk.CTk):
         if self._update_checking:
             self._schedule_auto_update_check(60000)
             return
+        now = time.time()
         if (self._last_update_check > 0
-                and time.time() - self._last_update_check
+                and self._last_update_check <= now + 300
+                and now - self._last_update_check
                 < UPDATE_CHECK_INTERVAL_SECONDS):
             self._schedule_auto_update_check()
             return
@@ -2974,11 +2972,22 @@ class MainWindow(ctk.CTk):
         self.entry_interval.delete(0, "end")
         self.entry_interval.insert(0, str(self._monitor_interval_seconds))
         self._auto_check_updates = bool(cfg.get("auto_check_updates", True))
+        raw_last = cfg.get("last_update_check", 0)
         try:
-            self._last_update_check = max(
-                0, int(cfg.get("last_update_check", 0) or 0))
+            raw_last_int = max(0, int(raw_last or 0))
         except (TypeError, ValueError):
-            self._last_update_check = 0
+            raw_last_int = 0
+        safe_last = sanitize_last_update_check(raw_last_int)
+        if safe_last != raw_last_int:
+            self._log(
+                f"配置中的上次更新检查时间异常（{raw_last_int}，未来时间），"
+                "已重置自动检查计时")
+            try:
+                save_config({**cfg, "last_update_check": safe_last})
+            except Exception:
+                pass
+            cfg["last_update_check"] = safe_last
+        self._last_update_check = safe_last
         self._skipped_update_version = str(
             cfg.get("skipped_update_version", "") or "").strip()
         self._update_feed_url = str(
